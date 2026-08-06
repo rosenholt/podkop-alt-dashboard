@@ -1,0 +1,1007 @@
+'use strict';
+'require view';
+'require uci';
+'require fs';
+
+var I18N = {
+  en: {
+    title: 'Podkop Dashboard',
+    empty: 'No proxy URIs were found in supported Podkop fields.',
+    section: 'Section',
+    field: 'Field',
+    item: 'Item',
+    protocol: 'Protocol',
+    raw_uri: 'Raw URI',
+    invalid: 'Invalid',
+    unnamed: 'Unnamed',
+    single: 'single',
+    loading_error: 'Could not read Podkop configuration.',
+    status: 'Status',
+    status_ok: 'Normal',
+    status_dead: 'Dead',
+    status_unknown: 'Unknown',
+    active: 'Active',
+    select: 'Select',
+    ping: 'Ping',
+    ping_all: 'Ping all',
+    details: 'Details',
+    pinging: 'Pinging...',
+    selecting: 'Selecting...',
+    selected_ok: 'Server selected',
+    delete_title: 'Delete',
+    delete_confirm: 'Mark configuration "{name}" from section {section} for deletion?',
+    delete_success: 'Pending deletions were applied',
+    delete_not_found: 'Configuration no longer found in section {section}',
+    delete_error: 'Could not delete configuration. Details are in console.',
+    deleting: 'Deleting...',
+    pending_delete: 'Pending delete',
+    pending_add: 'Pending add',
+    save_apply: 'Save & Apply',
+    reset: 'Reset',
+    nothing_to_apply: 'No pending changes',
+    applying_changes: 'Applying pending changes...',
+    add_server: 'Add server',
+    add: 'Add',
+    new_uri_placeholder: 'Paste vless://, hysteria2://, ...',
+    add_invalid: 'Enter a valid proxy URI',
+    add_duplicate: 'This URI is already present in the section',
+    add_staged: 'URI added to pending changes'
+  },
+  ru: {
+    title: 'Podkop Dashboard',
+    empty: 'В поддерживаемых полях Podkop не найдено proxy URI.',
+    section: 'Секция',
+    field: 'Поле',
+    item: 'Элемент',
+    protocol: 'Протокол',
+    raw_uri: 'Исходный URI',
+    invalid: 'Некорректный',
+    unnamed: 'Без имени',
+    single: 'single',
+    loading_error: 'Не удалось прочитать конфиг Podkop.',
+    status: 'Статус',
+    status_ok: 'Норм',
+    status_dead: 'Дохлая',
+    status_unknown: 'Неизвестно',
+    active: 'Активный',
+    select: 'Выбрать',
+    ping: 'Пинг',
+    ping_all: 'Пинг всех',
+    details: 'Детали',
+    pinging: 'Пингую...',
+    selecting: 'Выбираю...',
+    selected_ok: 'Сервер выбран',
+    delete_title: 'Удалить',
+    delete_confirm: 'Пометить конфигурацию «{name}» из секции {section} на удаление?',
+    delete_success: 'Отложенные удаления применены',
+    delete_not_found: 'Конфигурация больше не найдена в секции {section}',
+    delete_error: 'Не удалось удалить конфигурацию. Подробности в console.',
+    deleting: 'Удаление...',
+    pending_delete: 'На удаление',
+    pending_add: 'Будет добавлен',
+    save_apply: 'Save & Apply',
+    reset: 'Сброс',
+    nothing_to_apply: 'Нет отложенных изменений',
+    applying_changes: 'Применяю отложенные изменения...',
+    add_server: 'Добавить сервер',
+    add: 'Добавить',
+    new_uri_placeholder: 'Вставь vless://, hysteria2://, ...',
+    add_invalid: 'Введи корректный proxy URI',
+    add_duplicate: 'Такой URI уже есть в секции',
+    add_staged: 'URI добавлен в отложенные изменения'
+  }
+};
+
+function getLang() {
+  var lang = (typeof L !== 'undefined' && L && L.env && L.env.lang ? L.env.lang : '').toLowerCase();
+  return lang.indexOf('ru') === 0 ? 'ru' : 'en';
+}
+
+var UI_LANG = getLang();
+
+function t(key, vars) {
+  var template = (I18N[UI_LANG] && I18N[UI_LANG][key]) || I18N.en[key] || key;
+  if (!vars) {
+    return template;
+  }
+
+  return template.replace(/\{(\w+)\}/g, function (_, name) {
+    return vars[name] == null ? '' : String(vars[name]);
+  });
+}
+
+function text(value, fallback) {
+  var normalized = value == null ? '' : String(value).trim();
+  return normalized || (fallback == null ? '' : String(fallback));
+}
+
+function tryDecode(value) {
+  var normalized = text(value);
+  if (!normalized) {
+    return '';
+  }
+
+  try {
+    return decodeURIComponent(normalized);
+  } catch (e) {
+    return normalized;
+  }
+}
+
+function getScheme(rawUri) {
+  var match = text(rawUri).match(/^([a-z0-9+.-]+):\/\//i);
+  return match ? match[1].toLowerCase() : '';
+}
+
+function getProtocolLabel(rawUri) {
+  var scheme = getScheme(rawUri);
+  var labels = {
+    hysteria2: 'HY2',
+    shadowsocks: 'SS',
+    wireguard: 'WG'
+  };
+
+  return labels[scheme] || (scheme ? scheme.toUpperCase() : t('invalid'));
+}
+
+function getQueryParam(rawUri, names) {
+  var normalized = text(rawUri);
+  var qIndex = normalized.indexOf('?');
+  if (qIndex < 0) {
+    return '';
+  }
+
+  var endIndex = normalized.indexOf('#', qIndex);
+  var query = normalized.substring(qIndex + 1, endIndex >= 0 ? endIndex : normalized.length);
+  if (!query) {
+    return '';
+  }
+
+  var parts = query.split('&');
+  for (var i = 0; i < parts.length; i++) {
+    var part = parts[i];
+    var eqIndex = part.indexOf('=');
+    var key = eqIndex >= 0 ? part.substring(0, eqIndex) : part;
+    var value = eqIndex >= 0 ? part.substring(eqIndex + 1) : '';
+
+    if (names.indexOf(key.toLowerCase()) >= 0) {
+      return tryDecode(value.replace(/\+/g, '%20'));
+    }
+  }
+
+  return '';
+}
+
+function getFragmentName(rawUri) {
+  var normalized = text(rawUri);
+  var hashIndex = normalized.indexOf('#');
+  if (hashIndex < 0) {
+    return '';
+  }
+
+  return tryDecode(normalized.substring(hashIndex + 1));
+}
+
+function getHostPortFallback(rawUri) {
+  var normalized = text(rawUri);
+  if (!normalized) {
+    return '';
+  }
+
+  var withoutScheme = normalized.replace(/^[a-z0-9+.-]+:\/\//i, '');
+  var endIndex = withoutScheme.search(/[\/?#]/);
+  var authority = endIndex >= 0 ? withoutScheme.substring(0, endIndex) : withoutScheme;
+  var atIndex = authority.lastIndexOf('@');
+  var hostPort = atIndex >= 0 ? authority.substring(atIndex + 1) : authority;
+
+  return text(hostPort);
+}
+
+function getDisplayName(rawUri) {
+  return text(
+    getFragmentName(rawUri) ||
+    getQueryParam(rawUri, ['remark', 'remarks', 'ps', 'name']) ||
+    getHostPortFallback(rawUri),
+    t('unnamed')
+  );
+}
+
+function looksLikeProxyUri(rawUri) {
+  return /^[a-z0-9+.-]+:\/\//i.test(text(rawUri));
+}
+
+function splitPossibleUris(value) {
+  if (Array.isArray(value)) {
+    return value.map(function (item) { return text(item); }).filter(Boolean);
+  }
+
+  var normalized = text(value);
+  if (!normalized) {
+    return [];
+  }
+
+  if (normalized.indexOf('\n') >= 0 || normalized.indexOf('\r') >= 0) {
+    return normalized.split(/\r?\n/).map(function (item) {
+      return text(item);
+    }).filter(Boolean);
+  }
+
+  return [normalized];
+}
+
+function el(tag, attrs, children) {
+  var node = document.createElement(tag);
+  var key;
+
+  attrs = attrs || {};
+  for (key in attrs) {
+    if (attrs[key] == null) {
+      continue;
+    }
+    if (key === 'style') {
+      node.style.cssText = attrs[key];
+    } else {
+      node.setAttribute(key, attrs[key]);
+    }
+  }
+
+  (children || []).forEach(function (child) {
+    if (child == null) {
+      return;
+    }
+    node.appendChild(typeof child === 'string' ? document.createTextNode(child) : child);
+  });
+
+  return node;
+}
+
+function metaLine(label, value) {
+  return el('div', {
+    style: 'display:flex;gap:6px;align-items:flex-start;font-size:12px;line-height:1.35;color:#aab8cf;'
+  }, [
+    el('span', { style: 'color:#7f93b2;min-width:58px;flex:none;' }, [label + ':']),
+    el('span', { style: 'color:#d7e2f5;word-break:break-word;' }, [text(value)])
+  ]);
+}
+
+function parseJsonSafe(value, fallback) {
+  try {
+    return JSON.parse(value);
+  } catch (e) {
+    return fallback;
+  }
+}
+
+function getRuntimeNodeName(card) {
+  if (!card.sectionId || card.itemIndex == null) {
+    return '';
+  }
+
+  return card.sectionId + '-' + String(Number(card.itemIndex) + 1) + '-out';
+}
+
+function getStatusFromLatency(card, latencyMaps) {
+  if (card.optionName !== 'selector_proxy_links') {
+    return {
+      label: t('status_unknown'),
+      color: '#90a2bf',
+      latency: null
+    };
+  }
+
+  var sectionMap = (latencyMaps && latencyMaps[card.sectionId]) || {};
+  var latency = Number(sectionMap[getRuntimeNodeName(card)]);
+
+  if (isFinite(latency) && latency > 0) {
+    return {
+      label: t('status_ok'),
+      color: '#7effc2',
+      latency: latency
+    };
+  }
+
+  return {
+    label: t('status_dead'),
+    color: '#ff8f8f',
+    latency: null
+  };
+}
+
+function collectCards(latencyMaps, proxyState) {
+  var cards = [];
+  var sectionIndex = 0;
+  var activeNode = text((((proxyState || {}).proxies || {})['main-out'] || {}).now);
+
+  uci.sections('podkop').forEach(function (section) {
+    var sectionId = text(section['.name'], 'section_' + (++sectionIndex));
+    [
+      { optionName: 'selector_proxy_links', values: splitPossibleUris(section.selector_proxy_links) },
+      { optionName: 'urltest_proxy_links', values: splitPossibleUris(section.urltest_proxy_links) },
+      { optionName: 'proxy_string', values: splitPossibleUris(section.proxy_string) }
+    ].forEach(function (source) {
+      source.values.forEach(function (rawUri, itemIndex) {
+        var scheme = getScheme(rawUri);
+        var status;
+
+        if (!scheme) {
+          return;
+        }
+
+        status = getStatusFromLatency({
+          sectionId: sectionId,
+          optionName: source.optionName,
+          itemIndex: itemIndex
+        }, latencyMaps);
+
+        cards.push({
+          displayName: getDisplayName(rawUri),
+          protocol: getProtocolLabel(rawUri),
+          rawUri: rawUri,
+          sectionId: sectionId,
+          optionName: source.optionName,
+          itemIndex: itemIndex,
+          sourceCount: source.values.length,
+          runtimeNodeName: getRuntimeNodeName({ sectionId: sectionId, itemIndex: itemIndex }),
+          statusLabel: status.label,
+          statusColor: status.color,
+          latency: status.latency,
+          isActive: getRuntimeNodeName({ sectionId: sectionId, itemIndex: itemIndex }) === activeNode
+        });
+      });
+    });
+  });
+
+  cards.sort(function (a, b) {
+    var aDead = a.latency == null ? 1 : 0;
+    var bDead = b.latency == null ? 1 : 0;
+
+    if (aDead !== bDead) {
+      return aDead - bDead;
+    }
+
+    return a.displayName.localeCompare(b.displayName);
+  });
+
+  return cards;
+}
+
+function getSectionIdsForLatency() {
+  var seen = {};
+  var sectionIds = [];
+
+  uci.sections('podkop').forEach(function (section) {
+    var sectionId = text(section['.name']);
+    var selectorValues = splitPossibleUris(section.selector_proxy_links);
+
+    if (!sectionId || !selectorValues.length || seen[sectionId]) {
+      return;
+    }
+
+    seen[sectionId] = true;
+    sectionIds.push(sectionId);
+  });
+
+  return sectionIds;
+}
+
+function loadLatencyMaps() {
+  var sectionIds = getSectionIdsForLatency();
+  var result = {};
+
+  return Promise.all(sectionIds.map(function (sectionId) {
+    return fs.exec('/usr/bin/podkop', ['clash_api', 'get_group_latency', sectionId + '-out', '3000'])
+      .then(function (res) {
+        result[sectionId] = parseJsonSafe((res && res.stdout) || '{}', {});
+      })
+      .catch(function () {
+        result[sectionId] = {};
+      });
+  })).then(function () {
+    return result;
+  });
+}
+
+function loadProxyState() {
+  return fs.exec('/usr/bin/podkop', ['clash_api', 'get_proxies'])
+    .then(function (res) {
+      return parseJsonSafe((res && res.stdout) || '{}', {});
+    })
+    .catch(function () {
+      return {};
+    });
+}
+
+function loadLiveData() {
+  return Promise.all([loadLatencyMaps(), loadProxyState()]).then(function (parts) {
+    return {
+      latencyMaps: parts[0] || {},
+      proxyState: parts[1] || {}
+    };
+  });
+}
+
+function reloadPageSoon() {
+  window.setTimeout(function () {
+    window.location.reload();
+  }, 700);
+}
+
+function saveAndApplyChanges() {
+  return uci.save()
+    .then(function () {
+      return uci.apply();
+    })
+    .then(function () {
+      return fs.exec('/etc/init.d/podkop', ['reload'])
+        .catch(function () {
+          return fs.exec('/etc/init.d/podkop', ['restart']);
+        });
+    })
+    .then(function () {
+      return uci.load('podkop');
+    });
+}
+
+return view.extend({
+  load: function () {
+    return uci.load('podkop').then(function () {
+      return loadLiveData();
+    });
+  },
+
+  render: function (liveData) {
+    var root = el('div', {});
+    var cards = [];
+    var infoBox;
+    var pendingRemovals = {};
+    var pendingAdditions = {};
+    var saveApplyButton;
+    var resetButton;
+    var cardsContainer;
+    var addInput;
+    var addButton;
+    var pingAllButton;
+    var live = liveData || { latencyMaps: {}, proxyState: {} };
+    var expandedCards = {};
+
+    function getCardKey(card) {
+      return [card.sectionId, card.optionName, String(card.itemIndex), card.rawUri].join('||');
+    }
+
+    function hasPendingRemovals() {
+      return Object.keys(pendingRemovals).length > 0;
+    }
+
+    function hasPendingAdditions() {
+      return Object.keys(pendingAdditions).length > 0;
+    }
+
+    function updateActionButtons() {
+      var hasPending = hasPendingRemovals() || hasPendingAdditions();
+      if (saveApplyButton) {
+        saveApplyButton.disabled = !hasPending;
+        saveApplyButton.style.opacity = hasPending ? '1' : '.55';
+      }
+      if (resetButton) {
+        resetButton.disabled = !hasPending;
+        resetButton.style.opacity = hasPending ? '1' : '.55';
+      }
+    }
+
+    function buildStagedCard(uri, sectionId, optionName) {
+      return {
+        displayName: getDisplayName(uri),
+        protocol: getProtocolLabel(uri),
+        rawUri: uri,
+        sectionId: sectionId,
+        optionName: optionName,
+        itemIndex: -1,
+        sourceCount: 1,
+        runtimeNodeName: '',
+        statusLabel: t('status_unknown'),
+        statusColor: '#90a2bf',
+        latency: null,
+        isPendingAddition: true,
+        isActive: false
+      };
+    }
+
+    function getRenderableCards() {
+      var list = cards.slice();
+
+      Object.keys(pendingAdditions).forEach(function (key) {
+        list.push(pendingAdditions[key]);
+      });
+
+      list.sort(function (a, b) {
+        var aPending = a.isPendingAddition ? 1 : 0;
+        var bPending = b.isPendingAddition ? 1 : 0;
+        var aDead = a.latency == null ? 1 : 0;
+        var bDead = b.latency == null ? 1 : 0;
+
+        if (aPending !== bPending) {
+          return aPending - bPending;
+        }
+
+        if (aDead !== bDead) {
+          return aDead - bDead;
+        }
+
+        return a.displayName.localeCompare(b.displayName);
+      });
+
+      return list;
+    }
+
+    function setInfo(message, isError) {
+      infoBox.style.display = message ? 'block' : 'none';
+      infoBox.style.background = isError ? 'rgba(170,55,55,.14)' : 'rgba(66,122,87,.14)';
+      infoBox.style.borderColor = isError ? 'rgba(195,86,86,.45)' : 'rgba(91,168,118,.34)';
+      infoBox.style.color = isError ? '#ffb7b7' : '#b7f0c7';
+      infoBox.textContent = message || '';
+    }
+
+    function rebuildCards() {
+      var renderCards = getRenderableCards();
+
+      cardsContainer.innerHTML = '';
+
+      if (!renderCards.length) {
+        cardsContainer.appendChild(el('div', {
+          style: 'padding:14px;border-radius:14px;background:#171d28;border:1px solid #2d3749;color:#aab8cf;'
+        }, [t('empty')]));
+        updateActionButtons();
+        return;
+      }
+
+      renderCards.forEach(function (card) {
+        var key = getCardKey(card);
+        var pendingDelete = !!pendingRemovals[key];
+        var pendingAddition = !!card.isPendingAddition;
+        var confirmText = t('delete_confirm', {
+          name: card.displayName,
+          section: card.sectionId
+        });
+        var deleteButton = el('button', {
+          type: 'button',
+          title: t('delete_title'),
+          class: 'podkop-delete-btn'
+        }, ['🗑']);
+        var pingButton = el('button', {
+          type: 'button',
+          title: t('ping'),
+          class: 'podkop-delete-btn'
+        }, ['↻']);
+        var detailsButton = el('button', {
+          type: 'button',
+          title: t('details'),
+          class: 'podkop-delete-btn'
+        }, [expandedCards[key] ? '👁' : '👁']);
+        var selectButton = el('button', {
+          type: 'button',
+          title: t('select'),
+          class: 'podkop-delete-btn'
+        }, ['✓']);
+        var detailsBlock;
+        var statusNodes = [
+          el('span', {
+            style: 'display:inline-flex;align-items:center;justify-content:center;height:22px;padding:0 8px;border-radius:999px;border:1px solid rgba(143,162,192,.22);background:rgba(143,162,192,.08);color:' + card.statusColor + ';font-size:11px;font-weight:700;white-space:nowrap;'
+          }, [card.latency != null ? (card.statusLabel + ' • ' + card.latency + ' ms') : card.statusLabel])
+        ];
+
+        if (card.isActive) {
+          statusNodes.push(el('span', {
+            style: 'display:inline-flex;align-items:center;justify-content:center;height:22px;padding:0 8px;border-radius:999px;border:1px solid rgba(91,168,118,.34);background:rgba(66,122,87,.14);color:#9ff0b6;font-size:11px;font-weight:700;white-space:nowrap;'
+          }, [t('active')]));
+        }
+
+        if (pendingDelete) {
+          statusNodes.push(el('span', {
+            style: 'display:inline-flex;align-items:center;justify-content:center;height:22px;padding:0 8px;border-radius:999px;border:1px solid rgba(255,107,107,.32);background:rgba(170,55,55,.12);color:#ff8f8f;font-size:11px;font-weight:700;white-space:nowrap;'
+          }, [t('pending_delete')]));
+        }
+
+        if (pendingAddition) {
+          statusNodes.push(el('span', {
+            style: 'display:inline-flex;align-items:center;justify-content:center;height:22px;padding:0 8px;border-radius:999px;border:1px solid rgba(91,168,118,.34);background:rgba(66,122,87,.14);color:#9ff0b6;font-size:11px;font-weight:700;white-space:nowrap;'
+          }, [t('pending_add')]));
+        }
+
+        detailsButton.addEventListener('click', function (ev) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          expandedCards[key] = !expandedCards[key];
+          rebuildCards();
+        });
+
+        deleteButton.addEventListener('click', function (ev) {
+          ev.preventDefault();
+          ev.stopPropagation();
+
+          if (pendingAddition) {
+            delete pendingAdditions[key];
+            setInfo('', false);
+            rebuildCards();
+            return;
+          }
+
+          if (pendingDelete) {
+            delete pendingRemovals[key];
+            setInfo('', false);
+            rebuildCards();
+            return;
+          }
+
+          if (!window.confirm(confirmText)) {
+            return;
+          }
+
+          pendingRemovals[key] = {
+            sectionId: card.sectionId,
+            optionName: card.optionName,
+            itemIndex: card.itemIndex,
+            rawUri: card.rawUri,
+            displayName: card.displayName
+          };
+          setInfo('', false);
+          rebuildCards();
+        });
+
+        pingButton.addEventListener('click', function (ev) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          pingButton.disabled = true;
+          setInfo(t('pinging'), false);
+          fs.exec('/usr/bin/podkop', ['clash_api', 'get_proxy_latency', card.runtimeNodeName, '3000'])
+            .then(function (res) {
+              var payload = parseJsonSafe((res && res.stdout) || '{}', {});
+              var delay = Number(payload.delay);
+              if (isFinite(delay) && delay > 0) {
+                card.latency = delay;
+                card.statusLabel = t('status_ok');
+                card.statusColor = '#7effc2';
+              } else {
+                card.latency = null;
+                card.statusLabel = t('status_dead');
+                card.statusColor = '#ff8f8f';
+              }
+              setInfo('', false);
+              rebuildCards();
+            })
+            .catch(function (err) {
+              console.error('Podkop Dashboard ping card failed', err, card);
+              setInfo(t('delete_error'), true);
+            })
+            .finally(function () {
+              pingButton.disabled = false;
+            });
+        });
+
+        selectButton.addEventListener('click', function (ev) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          if (!card.runtimeNodeName || card.isPendingAddition) {
+            return;
+          }
+          selectButton.disabled = true;
+          setInfo(t('selecting'), false);
+          fs.exec('/usr/bin/podkop', ['clash_api', 'set_group_proxy', 'main-out', card.runtimeNodeName])
+            .then(function (res) {
+              var payload = parseJsonSafe((res && res.stdout) || '{}', {});
+              if (payload.success !== true) {
+                throw new Error('set_group_proxy failed');
+              }
+              cards.forEach(function (item) {
+                item.isActive = item.runtimeNodeName === card.runtimeNodeName;
+              });
+              setInfo(t('selected_ok'), false);
+              rebuildCards();
+            })
+            .catch(function (err) {
+              console.error('Podkop Dashboard select failed', err, card);
+              setInfo(t('delete_error'), true);
+            })
+            .finally(function () {
+              selectButton.disabled = false;
+            });
+        });
+
+        cardsContainer.appendChild(el('div', {
+          class: 'podkop-lite-card',
+          style: pendingDelete ? 'opacity:.58;border-color:#7b3a3a;' : (pendingAddition ? 'border-color:#2f6d4a;' : '')
+        }, [
+          el('div', {
+            style: 'display:flex;align-items:flex-start;justify-content:space-between;gap:10px;margin-bottom:8px;'
+          }, [
+            el('div', { style: 'min-width:0;flex:1 1 auto;' }, [
+              el('div', {
+                style: 'display:flex;align-items:flex-start;gap:8px;justify-content:space-between;'
+              }, [
+                el('div', {
+                  style: 'font-size:15px;font-weight:700;line-height:1.25;color:#f4f7ff;word-break:break-word;'
+                }, [card.displayName]),
+                el('div', {
+                  style: 'display:flex;align-items:center;gap:4px;flex:none;'
+                }, [detailsButton, pingButton, selectButton, deleteButton])
+              ]),
+              el('div', {
+                style: 'margin-top:6px;display:flex;align-items:center;gap:8px;flex-wrap:wrap;'
+              }, [
+                el('span', {
+                  style: 'display:inline-flex;align-items:center;justify-content:center;height:22px;padding:0 8px;border-radius:999px;border:1px solid #31425d;background:#202838;color:#9fc0ff;font-size:11px;font-weight:700;white-space:nowrap;'
+                }, [card.protocol])
+              ].concat(statusNodes))
+            ])
+          ]),
+          (detailsBlock = el('div', {
+            style: expandedCards[key] ? 'display:block;margin-top:8px;' : 'display:none;margin-top:8px;'
+          }, [
+            metaLine(t('section'), card.sectionId),
+            metaLine(t('field'), card.optionName),
+            metaLine(t('item'), pendingAddition ? t('pending_add') : (card.optionName === 'proxy_string' && card.sourceCount <= 1 ? t('single') : String(card.itemIndex))),
+            metaLine(t('status'), card.latency != null ? (card.statusLabel + ' • ' + card.latency + ' ms') : card.statusLabel),
+            el('div', { class: 'podkop-lite-uri' }, [
+              el('div', { style: 'color:#7f93b2;margin-bottom:3px;' }, [t('raw_uri') + ':']),
+              el('div', {}, [card.rawUri])
+            ])
+          ]))
+        ]));
+      });
+
+      updateActionButtons();
+    }
+
+    function applyPendingRemovals() {
+      var grouped = {};
+      var keys = Object.keys(pendingRemovals);
+      var additionKeys = Object.keys(pendingAdditions);
+
+      if (!keys.length && !additionKeys.length) {
+        setInfo(t('nothing_to_apply'), false);
+        return;
+      }
+
+      saveApplyButton.disabled = true;
+      resetButton.disabled = true;
+      setInfo(t('applying_changes'), false);
+
+      uci.load('podkop')
+        .then(function () {
+          keys.forEach(function (key) {
+            var item = pendingRemovals[key];
+            var groupKey = item.sectionId + '||' + item.optionName;
+
+            grouped[groupKey] = grouped[groupKey] || {
+              sectionId: item.sectionId,
+              optionName: item.optionName,
+              items: []
+            };
+
+            grouped[groupKey].items.push(item);
+          });
+        })
+
+        .then(function () {
+          Object.keys(grouped).forEach(function (groupKey) {
+            var group = grouped[groupKey];
+            var values = splitPossibleUris(uci.get('podkop', group.sectionId, group.optionName));
+            var toRemove = group.items.slice();
+            var removeIndexes = [];
+            var remaining;
+
+            toRemove.forEach(function (item) {
+              var removeIndex = -1;
+
+              if (item.itemIndex < values.length && values[item.itemIndex] === item.rawUri && removeIndexes.indexOf(item.itemIndex) < 0) {
+                removeIndex = item.itemIndex;
+              } else {
+                removeIndex = values.findIndex(function (value, idx) {
+                  return removeIndexes.indexOf(idx) < 0 && value === item.rawUri;
+                });
+              }
+
+              if (removeIndex === -1) {
+                throw new Error(t('delete_not_found', { section: item.sectionId }));
+              }
+
+              removeIndexes.push(removeIndex);
+            });
+
+            remaining = values.filter(function (_, idx) {
+              return removeIndexes.indexOf(idx) < 0;
+            });
+
+            if (remaining.length) {
+              uci.set('podkop', group.sectionId, group.optionName, remaining);
+            } else {
+              uci.unset('podkop', group.sectionId, group.optionName);
+            }
+          });
+        })
+        .then(function () {
+          additionKeys.forEach(function (key) {
+            var item = pendingAdditions[key];
+            var values = splitPossibleUris(uci.get('podkop', item.sectionId, item.optionName));
+
+            values.push(item.rawUri);
+            uci.set('podkop', item.sectionId, item.optionName, values);
+          });
+        })
+        .then(function () {
+          return saveAndApplyChanges();
+        })
+        .then(function () {
+          pendingRemovals = {};
+          pendingAdditions = {};
+          setInfo(t('delete_success'), false);
+          reloadPageSoon();
+        })
+        .catch(function (err) {
+          console.error('Podkop Dashboard apply pending deletions failed', err, pendingRemovals);
+          setInfo(t('delete_error'), true);
+          updateActionButtons();
+        });
+    }
+
+    function handleAddServer() {
+      var rawUri = text(addInput && addInput.value);
+      var sectionId = 'main';
+      var optionName = 'selector_proxy_links';
+      var key;
+      var exists;
+
+      if (!looksLikeProxyUri(rawUri)) {
+        setInfo(t('add_invalid'), true);
+        return;
+      }
+
+      exists = cards.some(function (card) {
+        return card.sectionId === sectionId &&
+          card.optionName === optionName &&
+          card.rawUri === rawUri;
+      }) || Object.keys(pendingAdditions).some(function (pendingKey) {
+        var item = pendingAdditions[pendingKey];
+        return item.sectionId === sectionId &&
+          item.optionName === optionName &&
+          item.rawUri === rawUri;
+      });
+
+      if (exists) {
+        setInfo(t('add_duplicate'), true);
+        return;
+      }
+
+      key = [sectionId, optionName, 'new', rawUri].join('||');
+      pendingAdditions[key] = buildStagedCard(rawUri, sectionId, optionName);
+      addInput.value = '';
+      setInfo(t('add_staged'), false);
+      rebuildCards();
+    }
+
+    root.appendChild(el('style', {}, [
+      '.podkop-lite-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:10px;}',
+      '.podkop-lite-card{background:linear-gradient(180deg,#1c2432 0%,#171d28 100%);border:1px solid #2d3749;border-radius:14px;padding:12px 13px;min-width:0;}',
+      '.podkop-lite-uri{margin-top:10px;padding-top:9px;border-top:1px solid rgba(143,162,192,.14);font-size:11px;line-height:1.35;color:#90a2bf;word-break:break-all;}',
+      '.podkop-delete-btn{width:24px;min-width:24px;height:24px;padding:0;border:0;border-radius:8px;background:transparent;color:#91a2bf;cursor:pointer;font-size:14px;line-height:1;transition:color .12s ease,background .12s ease;}',
+      '.podkop-delete-btn:hover{color:#ff6b6b;background:rgba(170,55,55,.12);}',
+      '.podkop-delete-btn:disabled{opacity:.5;cursor:default;}',
+      '@media (max-width: 640px){.podkop-lite-grid{grid-template-columns:1fr;}}'
+    ]));
+
+    try {
+      cards = collectCards((live && live.latencyMaps) || {}, (live && live.proxyState) || {});
+    } catch (e) {
+      return el('div', {
+        style: 'padding:16px;border-radius:14px;background:#171d28;border:1px solid #7b3a3a;color:#ffb4b4;'
+      }, [t('loading_error') + ' ' + String(e)]);
+    }
+
+    infoBox = el('div', {
+      style: 'display:none;margin-bottom:12px;padding:10px 12px;border-radius:12px;border:1px solid transparent;font-size:13px;line-height:1.4;'
+    });
+
+    root.appendChild(el('div', {
+      style: 'background:linear-gradient(180deg,#1c2432 0%,#171d28 100%);border:1px solid #2d3749;border-radius:18px;padding:18px 18px 16px;'
+    }, [
+      el('div', { style: 'font-size:20px;font-weight:800;color:#f4f7ff;margin-bottom:6px;' }, [t('title')]),
+      infoBox,
+      el('div', {
+        style: 'display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:14px;'
+      }, [
+        (addInput = el('input', {
+          type: 'text',
+          placeholder: t('new_uri_placeholder'),
+          style: 'flex:1 1 520px;min-width:240px;height:36px;padding:0 12px;border:1px solid #31425d;border-radius:10px;background:#121823;color:#e8eefc;font-size:13px;'
+        })),
+        (addButton = el('button', {
+          type: 'button',
+          style: 'height:36px;padding:0 14px;border:1px solid #2f6d4a;border-radius:10px;background:#1f3b2c;color:#d8ffe3;font-size:13px;font-weight:700;cursor:pointer;'
+        }, [t('add')]))
+      ]),
+      el('div', { style: 'display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:14px;' }, [
+        (pingAllButton = el('button', {
+          type: 'button',
+          style: 'height:34px;padding:0 14px;border:1px solid #42526a;border-radius:10px;background:#202838;color:#cbd8ea;font-size:13px;font-weight:700;cursor:pointer;'
+        }, [t('ping_all')])),
+        (saveApplyButton = el('button', {
+          type: 'button',
+          style: 'height:34px;padding:0 14px;border:1px solid #2f6d4a;border-radius:10px;background:#1f3b2c;color:#d8ffe3;font-size:13px;font-weight:700;cursor:pointer;'
+        }, [t('save_apply')])),
+        (resetButton = el('button', {
+          type: 'button',
+          style: 'height:34px;padding:0 14px;border:1px solid #42526a;border-radius:10px;background:#202838;color:#cbd8ea;font-size:13px;font-weight:700;cursor:pointer;'
+        }, [t('reset')]))
+      ]),
+      (cardsContainer = el('div', { class: 'podkop-lite-grid' }, cards.length ? [] : [
+        el('div', {
+          style: 'padding:14px;border-radius:14px;background:#171d28;border:1px solid #2d3749;color:#aab8cf;'
+        }, [t('empty')])
+      ]))
+    ]));
+
+    saveApplyButton.addEventListener('click', function (ev) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      applyPendingRemovals();
+    });
+
+    addButton.addEventListener('click', function (ev) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      handleAddServer();
+    });
+
+    pingAllButton.addEventListener('click', function (ev) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      pingAllButton.disabled = true;
+      setInfo(t('pinging'), false);
+      loadLiveData()
+        .then(function (fresh) {
+          live = fresh || { latencyMaps: {}, proxyState: {} };
+          cards = collectCards((live && live.latencyMaps) || {}, (live && live.proxyState) || {});
+          setInfo('', false);
+          rebuildCards();
+        })
+        .catch(function (err) {
+          console.error('Podkop Dashboard ping all failed', err);
+          setInfo(t('delete_error'), true);
+        })
+        .finally(function () {
+          pingAllButton.disabled = false;
+        });
+    });
+
+    addInput.addEventListener('keydown', function (ev) {
+      if (ev.key === 'Enter') {
+        ev.preventDefault();
+        handleAddServer();
+      }
+    });
+
+    resetButton.addEventListener('click', function (ev) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      pendingRemovals = {};
+      pendingAdditions = {};
+      setInfo('', false);
+      if (addInput) {
+        addInput.value = '';
+      }
+      rebuildCards();
+    });
+
+    rebuildCards();
+    updateActionButtons();
+
+    if (!cards.length) {
+      cardsContainer.innerHTML = '';
+      cardsContainer.appendChild(el('div', {
+        style: 'padding:14px;border-radius:14px;background:#171d28;border:1px solid #2d3749;color:#aab8cf;'
+      }, [t('empty')])
+      );
+    }
+
+    return root;
+  }
+});

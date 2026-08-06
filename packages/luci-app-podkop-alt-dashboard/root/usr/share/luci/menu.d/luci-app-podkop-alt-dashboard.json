@@ -1,0 +1,13 @@
+{
+  "admin/services/podkop-dashboard": {
+    "title": "Podkop Dashboard",
+    "order": 95,
+    "action": {
+      "type": "view",
+      "path": "podkop_alt_dashboard/main"
+    },
+    "depends": {
+      "acl": [ "luci-base" ]
+    }
+  }
+}
