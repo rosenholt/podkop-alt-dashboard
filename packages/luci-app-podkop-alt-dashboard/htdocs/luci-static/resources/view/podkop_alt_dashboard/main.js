@@ -197,6 +197,24 @@ function getHostPortFallback(rawUri) {
   return text(hostPort);
 }
 
+function getPingTarget(rawUri) {
+  var hostPort = getHostPortFallback(rawUri);
+  var host = '';
+  var endBracket;
+
+  if (!hostPort) {
+    return '';
+  }
+
+  if (hostPort.charAt(0) === '[') {
+    endBracket = hostPort.indexOf(']');
+    return endBracket > 1 ? hostPort.substring(1, endBracket) : '';
+  }
+
+  host = hostPort.split(':')[0];
+  return text(host);
+}
+
 function getDisplayName(rawUri) {
   return text(
     getFragmentName(rawUri) ||
@@ -280,23 +298,73 @@ function getRuntimeNodeName(card) {
   return card.sectionId + '-' + String(Number(card.itemIndex) + 1) + '-out';
 }
 
-function getStatusFromLatency(card, latencyMaps) {
-  if (card.optionName !== 'selector_proxy_links') {
-    return {
-      label: t('status_unknown'),
-      color: '#90a2bf',
-      latency: null
-    };
+function getCardKey(card) {
+  return [text(card.sectionId), text(card.optionName), String(Number(card.itemIndex))].join('|');
+}
+
+function normalizeLatency(latency) {
+  var value = Number(latency);
+  return isFinite(value) && value > 0 ? Math.round(value) : null;
+}
+
+function parsePingLatency(stdout) {
+  var normalized = text(stdout);
+  var summaryMatch;
+  var avg;
+  var packetMatches;
+  var samples;
+
+  if (!normalized) {
+    return null;
   }
 
-  var sectionMap = (latencyMaps && latencyMaps[card.sectionId]) || {};
-  var latency = Number(sectionMap[getRuntimeNodeName(card)]);
+  summaryMatch = normalized.match(/(?:round-trip|rtt)[^=]*=\s*([\d.]+)\/([\d.]+)\/([\d.]+)(?:\/[\d.]+)?\s*ms/i);
+  if (summaryMatch) {
+    avg = Number(summaryMatch[2]);
+    return normalizeLatency(avg);
+  }
 
-  if (isFinite(latency) && latency > 0) {
+  packetMatches = normalized.match(/time[=<]([\d.]+)/ig);
+  if (packetMatches && packetMatches.length) {
+    samples = packetMatches.map(function (part) {
+      return Number(part.replace(/[^0-9.]/g, ''));
+    }).filter(function (value) {
+      return isFinite(value) && value > 0;
+    }).sort(function (a, b) {
+      return a - b;
+    });
+
+    if (samples.length) {
+      return normalizeLatency(samples[Math.floor(samples.length / 2)]);
+    }
+  }
+
+  return null;
+}
+
+function getStatusFromLatency(card, directPingMaps, proxyLatencyMaps) {
+  var directLatency = normalizeLatency((directPingMaps || {})[getCardKey(card)]);
+  var proxyLatency = null;
+  var sectionMap;
+
+  if (directLatency != null) {
     return {
       label: t('status_ok'),
       color: '#7effc2',
-      latency: latency
+      latency: directLatency
+    };
+  }
+
+  if (card.optionName === 'selector_proxy_links') {
+    sectionMap = (proxyLatencyMaps && proxyLatencyMaps[card.sectionId]) || {};
+    proxyLatency = normalizeLatency(sectionMap[getRuntimeNodeName(card)]);
+  }
+
+  if (proxyLatency != null) {
+    return {
+      label: t('status_ok'),
+      color: '#7effc2',
+      latency: proxyLatency
     };
   }
 
@@ -307,13 +375,13 @@ function getStatusFromLatency(card, latencyMaps) {
   };
 }
 
-function collectCards(latencyMaps, proxyState) {
-  var cards = [];
+function collectProxyEntries() {
+  var entries = [];
   var sectionIndex = 0;
-  var activeNode = text((((proxyState || {}).proxies || {})['main-out'] || {}).now);
 
   uci.sections('podkop').forEach(function (section) {
     var sectionId = text(section['.name'], 'section_' + (++sectionIndex));
+
     [
       { optionName: 'selector_proxy_links', values: splitPossibleUris(section.selector_proxy_links) },
       { optionName: 'urltest_proxy_links', values: splitPossibleUris(section.urltest_proxy_links) },
@@ -321,19 +389,12 @@ function collectCards(latencyMaps, proxyState) {
     ].forEach(function (source) {
       source.values.forEach(function (rawUri, itemIndex) {
         var scheme = getScheme(rawUri);
-        var status;
 
         if (!scheme) {
           return;
         }
 
-        status = getStatusFromLatency({
-          sectionId: sectionId,
-          optionName: source.optionName,
-          itemIndex: itemIndex
-        }, latencyMaps);
-
-        cards.push({
+        entries.push({
           displayName: getDisplayName(rawUri),
           protocol: getProtocolLabel(rawUri),
           rawUri: rawUri,
@@ -342,12 +403,27 @@ function collectCards(latencyMaps, proxyState) {
           itemIndex: itemIndex,
           sourceCount: source.values.length,
           runtimeNodeName: getRuntimeNodeName({ sectionId: sectionId, itemIndex: itemIndex }),
-          statusLabel: status.label,
-          statusColor: status.color,
-          latency: status.latency,
-          isActive: getRuntimeNodeName({ sectionId: sectionId, itemIndex: itemIndex }) === activeNode
+          pingTarget: getPingTarget(rawUri)
         });
       });
+    });
+  });
+
+  return entries;
+}
+
+function collectCards(directPingMaps, proxyLatencyMaps, proxyState) {
+  var cards = [];
+  var activeNode = text((((proxyState || {}).proxies || {})['main-out'] || {}).now);
+
+  collectProxyEntries().forEach(function (entry) {
+    var status = getStatusFromLatency(entry, directPingMaps, proxyLatencyMaps);
+
+    cards.push(Object.assign({}, entry, {
+      statusLabel: status.label,
+      statusColor: status.color,
+      latency: status.latency,
+      isActive: entry.runtimeNodeName === activeNode
     });
   });
 
@@ -384,7 +460,7 @@ function getSectionIdsForLatency() {
   return sectionIds;
 }
 
-function loadLatencyMaps() {
+function loadProxyLatencyMaps() {
   var sectionIds = getSectionIdsForLatency();
   var result = {};
 
@@ -401,6 +477,32 @@ function loadLatencyMaps() {
   });
 }
 
+function pingTargetHost(host) {
+  if (!host) {
+    return Promise.resolve(null);
+  }
+
+  return fs.exec('/bin/busybox', ['ping', '-c', '3', '-W', '1', host])
+    .then(function (res) {
+      return parsePingLatency((res && res.stdout) || '');
+    })
+    .catch(function () {
+      return null;
+    });
+}
+
+function loadDirectPingMaps() {
+  var result = {};
+
+  return Promise.all(collectProxyEntries().map(function (entry) {
+    return pingTargetHost(entry.pingTarget).then(function (latency) {
+      result[getCardKey(entry)] = latency;
+    });
+  })).then(function () {
+    return result;
+  });
+}
+
 function loadProxyState() {
   return fs.exec('/usr/bin/podkop', ['clash_api', 'get_proxies'])
     .then(function (res) {
@@ -412,10 +514,11 @@ function loadProxyState() {
 }
 
 function loadLiveData() {
-  return Promise.all([loadLatencyMaps(), loadProxyState()]).then(function (parts) {
+  return Promise.all([loadDirectPingMaps(), loadProxyLatencyMaps(), loadProxyState()]).then(function (parts) {
     return {
-      latencyMaps: parts[0] || {},
-      proxyState: parts[1] || {}
+      directPingMaps: parts[0] || {},
+      proxyLatencyMaps: parts[1] || {},
+      proxyState: parts[2] || {}
     };
   });
 }
@@ -461,7 +564,7 @@ return view.extend({
     var addInput;
     var addButton;
     var pingAllButton;
-    var live = liveData || { latencyMaps: {}, proxyState: {} };
+    var live = liveData || { directPingMaps: {}, proxyLatencyMaps: {}, proxyState: {} };
     var expandedCards = {};
 
     function getCardKey(card) {
@@ -493,6 +596,7 @@ return view.extend({
         displayName: getDisplayName(uri),
         protocol: getProtocolLabel(uri),
         rawUri: uri,
+        pingTarget: getPingTarget(uri),
         sectionId: sectionId,
         optionName: optionName,
         itemIndex: -1,
@@ -652,19 +756,39 @@ return view.extend({
           ev.stopPropagation();
           pingButton.disabled = true;
           setInfo(t('pinging'), false);
-          fs.exec('/usr/bin/podkop', ['clash_api', 'get_proxy_latency', card.runtimeNodeName, '3000'])
-            .then(function (res) {
-              var payload = parseJsonSafe((res && res.stdout) || '{}', {});
-              var delay = Number(payload.delay);
-              if (isFinite(delay) && delay > 0) {
+          pingTargetHost(card.pingTarget)
+            .then(function (delay) {
+              if (delay != null) {
                 card.latency = delay;
                 card.statusLabel = t('status_ok');
                 card.statusColor = '#7effc2';
-              } else {
+                return;
+              }
+
+              if (!card.runtimeNodeName) {
                 card.latency = null;
                 card.statusLabel = t('status_dead');
                 card.statusColor = '#ff8f8f';
+                return;
               }
+
+              return fs.exec('/usr/bin/podkop', ['clash_api', 'get_proxy_latency', card.runtimeNodeName, '3000'])
+                .then(function (res) {
+                  var payload = parseJsonSafe((res && res.stdout) || '{}', {});
+                  var proxyDelay = normalizeLatency(payload.delay);
+
+                  if (proxyDelay != null) {
+                    card.latency = proxyDelay;
+                    card.statusLabel = t('status_ok');
+                    card.statusColor = '#7effc2';
+                  } else {
+                    card.latency = null;
+                    card.statusLabel = t('status_dead');
+                    card.statusColor = '#ff8f8f';
+                  }
+                });
+            })
+            .then(function () {
               setInfo('', false);
               rebuildCards();
             })
@@ -889,7 +1013,7 @@ return view.extend({
     ]));
 
     try {
-      cards = collectCards((live && live.latencyMaps) || {}, (live && live.proxyState) || {});
+      cards = collectCards((live && live.directPingMaps) || {}, (live && live.proxyLatencyMaps) || {}, (live && live.proxyState) || {});
     } catch (e) {
       return el('div', {
         style: 'padding:16px;border-radius:14px;background:#171d28;border:1px solid #7b3a3a;color:#ffb4b4;'
@@ -958,8 +1082,8 @@ return view.extend({
       setInfo(t('pinging'), false);
       loadLiveData()
         .then(function (fresh) {
-          live = fresh || { latencyMaps: {}, proxyState: {} };
-          cards = collectCards((live && live.latencyMaps) || {}, (live && live.proxyState) || {});
+          live = fresh || { directPingMaps: {}, proxyLatencyMaps: {}, proxyState: {} };
+          cards = collectCards((live && live.directPingMaps) || {}, (live && live.proxyLatencyMaps) || {}, (live && live.proxyState) || {});
           setInfo('', false);
           rebuildCards();
         })
