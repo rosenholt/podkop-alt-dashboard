@@ -1,87 +1,164 @@
 # Podkop Alt Dashboard
 
-> Alternative LuCI dashboard for Podkop on OpenWrt
+> Compact LuCI dashboard for Podkop on OpenWrt
 
 [Русский](README.md) | [English](README.en.md)
 
-`Podkop Alt Dashboard` is a separate LuCI interface for manually managing the Podkop proxy list. It is not meant to be presented as a “fork for the sake of forking”: it is a standalone dashboard with its own UX, its own card-based workflow, and its own manual administration flow for proxy servers.
+`Podkop Alt Dashboard` is a standalone LuCI UI for managing Podkop servers directly from the router web interface. It is not presented as a rebranded fork; it is a separate dashboard with its own compact card-based workflow, subscription import flow, and per-section server management.
 
-The project is inspired by:
+Inspired by:
 
-- Podkop as the main runtime layer on the router
-- practical LuCI workflows for pinging, selecting, and cleaning proxy lists directly from the router UI
+- Podkop as the main proxy/runtime layer on the router
+- practical LuCI workflows for checking, selecting, and cleaning proxy servers without editing UCI manually all the time
 
-## What it does
+## Features
 
-The dashboard works with the real Podkop server list stored in:
+- compact server cards
+- readable names parsed from URI metadata (`#fragment`, `remark`, and other supported name sources)
+- grouping by Podkop section
+- target section selection for adding servers
+- active server badge per section
+- active server switching through live Podkop API
+- single-card ping
+- `Ping all` for the server list
+- manual add for `vless://`, `hysteria2://`, and other supported URI types
+- staged add/remove workflow with `Save & Apply`
+- exact URI removal without deleting the whole section
+- subscription import without wiping the current list
+- selective add from imported subscription items
+- `Select all / Unselect all` in import view
+- `xhttp` marked as `Unsupported`
+- raw URI hidden behind the eye button
 
-- `podkop.main.selector_proxy_links`
+## Data model
 
-It allows you to:
+The dashboard works with real Podkop values, mainly fields such as:
 
-- view servers as cards
-- display human-readable names from URI `#fragment`
-- see which server is currently active
-- ping one server
-- ping all servers
-- select the active server
-- add new proxy URIs manually
-- mark servers for deletion
-- apply changes through `Save & Apply`
-- keep technical card details hidden until you open them with the eye button
+- `selector_proxy_links`
+- `urltest_proxy_links`
+- `proxy_string`
+
+The UI reads from UCI and writes back through the normal Podkop/LuCI flow:
+
+- changes are written back into `uci` config `podkop`
+- then applied through the normal `Save & Apply`
+- live active-node switching is done through `podkop clash_api`
 
 Important behavior:
 
-- manual additions do not wipe the existing server list
-- deletions are staged first and only applied on `Save & Apply`
-- active server switching uses the live Podkop API
+- adding from manual input or subscription does not clear the existing list
+- deletions are staged locally first and only committed on `Save & Apply`
+- duplicate display names are not used as identifiers
+- matching is done by raw URI and section binding
 
 ## Requirements
 
 - OpenWrt
-- installed [Podkop](https://github.com/itdoginfo/podkop)
 - LuCI
+- installed [Podkop](https://github.com/itdoginfo/podkop)
 
 ## Install
 
-One-line install:
+Using `wget`:
 
 ```sh
 sh <(wget -O - https://github.com/rosenholt/podkop-alt-dashboard/raw/main/install.sh)
 ```
 
-If `curl` works better on the device:
+Using `curl`:
 
 ```sh
 sh <(curl -fsSL https://github.com/rosenholt/podkop-alt-dashboard/raw/main/install.sh)
 ```
 
-## Where to find it in LuCI
+Installed components:
+
+- LuCI views `main.js` and `main_v2.js`
+- LuCI menu entry
+- rpcd ACL for `uci podkop` access and required Podkop exec calls
 
 After installation, open:
 
 - `Services -> Podkop Dashboard`
 
-## What is already in the current version
+## Uninstall
 
-- server cards
-- hidden/revealed technical details through the eye button
-- `Normal` / `Dead` status
-- single-server ping
-- `Ping all`
-- active server selection
-- manual URI addition
+```sh
+sh <(wget -O - https://github.com/rosenholt/podkop-alt-dashboard/raw/main/uninstall.sh)
+```
+
+or
+
+```sh
+sh <(curl -fsSL https://github.com/rosenholt/podkop-alt-dashboard/raw/main/uninstall.sh)
+```
+
+## Current version: 0.3.0
+
+- standalone dashboard instead of the old Obhodiq page
+- compact server cards
+- vertical grouping by sections
+- synchronized target section selection for Servers and Import subscription
+- correct active badge handling across multiple sections
+- subscription import without clearing the current list
+- single add and bulk add from import
+- `Select all / Unselect all`
 - staged deletion through `Save & Apply`
+- single import ping without temporary `dashboard_probe` section
+- compact details block: eye button shows only raw URI
+- install/uninstall scripts for direct router deployment
 
-## Planned next
+## Change summary so far
 
-- subscription import without wiping the current list
-- selective add from imported subscription items
-- server rename through URI `#fragment` editing
-- more cleanup and UI simplification
+1. Dashboard foundation:
+   - moved to a dedicated LuCI view
+   - added its own `Services -> Podkop Dashboard` menu entry
 
-## Important note
+2. Server management:
+   - per-section card grouping
+   - server selection within the correct section
+   - statuses and active state
+   - `Ping all` and single-card ping
 
-This project does not replace Podkop and is not a VPN service. Routing, runtime behavior, and actual proxy handling are still performed by Podkop itself.
+3. Change workflow:
+   - manual URI add
+   - staged add/remove
+   - apply only through `Save & Apply`
 
-The dashboard is an interface layer for managing what Podkop already stores and runs.
+4. Subscription import:
+   - URL / base64 / plain text parsing
+   - selectable checkboxes
+   - `Select all / Unselect all`
+   - import bound to the selected target section
+   - duplicate protection
+   - `xhttp` marked as unsupported
+
+5. Infrastructure:
+   - rpcd ACL
+   - install/uninstall scripts
+   - cleanup of old `obhodiq` UI leftovers during install
+
+## Manual install from source
+
+If you want to deploy manually instead of using `install.sh`:
+
+1. Copy:
+   - `packages/luci-app-podkop-alt-dashboard/htdocs/luci-static/resources/view/podkop_alt_dashboard/main.js`
+   - `packages/luci-app-podkop-alt-dashboard/htdocs/luci-static/resources/view/podkop_alt_dashboard/main_v2.js`
+   - `packages/luci-app-podkop-alt-dashboard/root/usr/share/luci/menu.d/luci-app-podkop-alt-dashboard.json`
+   - `packages/luci-app-podkop-alt-dashboard/root/usr/share/rpcd/acl.d/luci-app-podkop-alt-dashboard.json`
+
+2. Place them into:
+   - `/www/luci-static/resources/view/podkop_alt_dashboard/`
+   - `/usr/share/luci/menu.d/`
+   - `/usr/share/rpcd/acl.d/`
+
+3. Clear LuCI cache:
+
+```sh
+rm -f /tmp/luci-indexcache /tmp/luci-modulecache/*
+```
+
+## Note
+
+This project does not replace Podkop. It manages what Podkop already stores and runs.

@@ -20,6 +20,7 @@ var I18N = {
     status_ok: 'Normal',
     status_dead: 'Dead',
     status_unknown: 'Unknown',
+    status_unsupported: 'Unsupported',
     active: 'Active',
     select: 'Select',
     ping: 'Ping',
@@ -41,11 +42,13 @@ var I18N = {
     nothing_to_apply: 'No pending changes',
     applying_changes: 'Applying pending changes...',
     add_server: 'Add server',
+    target_section: 'Target section',
     add: 'Add',
     new_uri_placeholder: 'Paste vless://, hysteria2://, ...',
     add_invalid: 'Enter a valid proxy URI',
     add_duplicate: 'This URI is already present in the section',
     add_staged: 'URI added to pending changes',
+    add_unsupported: 'This configuration is not supported by Podkop',
     tab_servers: 'Servers',
     tab_subscription: 'Import subscription',
     subscription_title: 'Add from subscription',
@@ -62,11 +65,14 @@ var I18N = {
     subscription_duplicate: 'Already present',
     subscription_pending: 'Already pending',
     subscription_ready: 'Ready to add',
+    subscription_unsupported: 'Unsupported',
     subscription_selected: 'Selected',
     subscription_added: 'Added to pending changes',
     subscription_added_count: 'Added {count} server(s) to pending changes',
     subscription_fetch_error: 'Could not load subscription',
-    subscription_checked_only: 'Select at least one server'
+    subscription_checked_only: 'Select at least one server',
+    subscription_select_all: 'Select all',
+    subscription_unselect_all: 'Unselect all'
   },
   ru: {
     title: 'Podkop Dashboard',
@@ -84,6 +90,7 @@ var I18N = {
     status_ok: 'Норм',
     status_dead: 'Дохлая',
     status_unknown: 'Неизвестно',
+    status_unsupported: 'Неподдерживается',
     active: 'Активный',
     select: 'Выбрать',
     ping: 'Пинг',
@@ -105,11 +112,13 @@ var I18N = {
     nothing_to_apply: 'Нет отложенных изменений',
     applying_changes: 'Применяю отложенные изменения...',
     add_server: 'Добавить сервер',
+    target_section: 'Целевая секция',
     add: 'Добавить',
     new_uri_placeholder: 'Вставь vless://, hysteria2://, ...',
     add_invalid: 'Введи корректный proxy URI',
     add_duplicate: 'Такой URI уже есть в секции',
     add_staged: 'URI добавлен в отложенные изменения',
+    add_unsupported: 'Эта конфигурация не поддерживается Podkop',
     tab_servers: 'Серверы',
     tab_subscription: 'Импорт подписки',
     subscription_title: 'Добавить из подписки',
@@ -126,11 +135,14 @@ var I18N = {
     subscription_duplicate: 'Уже есть',
     subscription_pending: 'Уже в pending',
     subscription_ready: 'Можно добавить',
+    subscription_unsupported: 'Неподдерживается',
     subscription_selected: 'Выбран',
     subscription_added: 'Добавлено в pending',
     subscription_added_count: 'В pending добавлено серверов: {count}',
     subscription_fetch_error: 'Не удалось загрузить подписку',
-    subscription_checked_only: 'Выбери хотя бы один сервер'
+    subscription_checked_only: 'Выбери хотя бы один сервер',
+    subscription_select_all: 'Выбрать все',
+    subscription_unselect_all: 'Снять все'
   }
 };
 
@@ -184,6 +196,10 @@ function getProtocolLabel(rawUri) {
   };
 
   return labels[scheme] || (scheme ? scheme.toUpperCase() : t('invalid'));
+}
+
+function isUnsupportedUri(rawUri) {
+  return text(getQueryParam(rawUri, ['type'])).toLowerCase() === 'xhttp';
 }
 
 function getQueryParam(rawUri, names) {
@@ -337,13 +353,22 @@ function isLikelyUrl(value) {
 }
 
 function decodeBase64Text(value) {
-  var normalized = text(value).replace(/\s+/g, '');
+  var normalized = text(value).replace(/\s+/g, '').replace(/-/g, '+').replace(/_/g, '/');
   var binary;
   var bytes;
   var i;
+  var padding;
 
-  if (!normalized || !/^[A-Za-z0-9+/=]+$/.test(normalized) || normalized.length % 4 !== 0) {
+  if (!normalized || !/^[A-Za-z0-9+/=]+$/.test(normalized)) {
     return '';
+  }
+
+  padding = normalized.length % 4;
+  if (padding === 1) {
+    return '';
+  }
+  if (padding > 0) {
+    normalized += new Array(5 - padding).join('=');
   }
 
   try {
@@ -373,6 +398,36 @@ function decodeBase64Text(value) {
   }
 }
 
+function extractBase64Payload(value) {
+  var normalized = text(value);
+  var lines;
+  var candidates;
+  var best = '';
+
+  if (!normalized) {
+    return '';
+  }
+
+  lines = normalized.split(/\r?\n/).map(function (line) {
+    return text(line);
+  }).filter(Boolean);
+
+  candidates = lines.filter(function (line) {
+    return /^[A-Za-z0-9+/_=-]+$/.test(line) && line.length > 32;
+  });
+
+  if (candidates.length) {
+    candidates.forEach(function (line) {
+      if (line.length > best.length) {
+        best = line;
+      }
+    });
+    return best;
+  }
+
+  return normalized;
+}
+
 function extractProxyUris(value) {
   return text(value).split(/\r?\n/).map(function (line) {
     return text(line);
@@ -384,12 +439,14 @@ function extractProxyUris(value) {
 function parseSubscriptionText(value) {
   var direct = extractProxyUris(value);
   var decoded;
+  var base64Payload;
 
   if (direct.length) {
     return direct;
   }
 
-  decoded = decodeBase64Text(value);
+  base64Payload = extractBase64Payload(value);
+  decoded = decodeBase64Text(base64Payload);
   if (decoded) {
     return extractProxyUris(decoded);
   }
@@ -481,15 +538,14 @@ function parsePingLatency(stdout) {
 }
 
 function getStatusFromLatency(card, directPingMaps, proxyLatencyMaps) {
-  var directLatency = normalizeLatency((directPingMaps || {})[getCardKey(card)]);
   var proxyLatency = null;
   var sectionMap;
 
-  if (directLatency != null) {
+  if (isUnsupportedUri(card.rawUri)) {
     return {
-      label: t('status_ok'),
-      color: '#7effc2',
-      latency: directLatency
+      label: t('status_unsupported'),
+      color: '#ffb86b',
+      latency: null
     };
   }
 
@@ -552,7 +608,16 @@ function collectProxyEntries() {
 
 function collectCards(directPingMaps, proxyLatencyMaps, proxyState) {
   var cards = [];
-  var activeNode = text((((proxyState || {}).proxies || {})['main-out'] || {}).now);
+  var proxyMap = ((proxyState || {}).proxies || {});
+  var activeNodeBySection = {};
+
+  Object.keys(proxyMap).forEach(function (proxyName) {
+    if (!/-out$/.test(proxyName) || /-\d+-out$/.test(proxyName)) {
+      return;
+    }
+
+    activeNodeBySection[proxyName.replace(/-out$/, '')] = text((proxyMap[proxyName] || {}).now);
+  });
 
   collectProxyEntries().forEach(function (entry) {
     var status = getStatusFromLatency(entry, directPingMaps, proxyLatencyMaps);
@@ -561,7 +626,7 @@ function collectCards(directPingMaps, proxyLatencyMaps, proxyState) {
       statusLabel: status.label,
       statusColor: status.color,
       latency: status.latency,
-      isActive: entry.runtimeNodeName === activeNode
+      isActive: entry.runtimeNodeName === activeNodeBySection[entry.sectionId]
     }));
   });
 
@@ -615,30 +680,27 @@ function loadProxyLatencyMaps() {
   });
 }
 
-function pingTargetHost(host) {
+function pingTargetHost(host, options) {
+  var params;
+  var count;
+  var timeout;
+
   if (!host) {
     return Promise.resolve(null);
   }
 
-  return fs.exec('/bin/busybox', ['ping', '-c', '3', '-W', '1', host])
+  options = options || {};
+  count = String(Number(options.count) > 0 ? Number(options.count) : 3);
+  timeout = String(Number(options.timeout) > 0 ? Number(options.timeout) : 1);
+  params = ['ping', '-c', count, '-W', timeout, host];
+
+  return fs.exec('/bin/busybox', params)
     .then(function (res) {
       return parsePingLatency((res && res.stdout) || '');
     })
     .catch(function () {
       return null;
     });
-}
-
-function loadDirectPingMaps() {
-  var result = {};
-
-  return Promise.all(collectProxyEntries().map(function (entry) {
-    return pingTargetHost(entry.pingTarget).then(function (latency) {
-      result[getCardKey(entry)] = latency;
-    });
-  })).then(function () {
-    return result;
-  });
 }
 
 function loadProxyState() {
@@ -652,11 +714,10 @@ function loadProxyState() {
 }
 
 function loadLiveData() {
-  return Promise.all([loadDirectPingMaps(), loadProxyLatencyMaps(), loadProxyState()]).then(function (parts) {
+  return Promise.all([loadProxyLatencyMaps(), loadProxyState()]).then(function (parts) {
     return {
-      directPingMaps: parts[0] || {},
-      proxyLatencyMaps: parts[1] || {},
-      proxyState: parts[2] || {}
+      proxyLatencyMaps: parts[0] || {},
+      proxyState: parts[1] || {}
     };
   });
 }
@@ -701,22 +762,26 @@ return view.extend({
     var cardsContainer;
     var addInput;
     var addButton;
+    var sectionSelect;
+    var subscriptionSectionSelect;
     var pingAllButton;
     var subscriptionInput;
     var subscriptionParseButton;
     var subscriptionClearButton;
     var subscriptionPingAllButton;
     var subscriptionAddSelectedButton;
+    var subscriptionSelectAllButton;
     var subscriptionContainer;
     var serversTabButton;
     var subscriptionTabButton;
     var serversPanel;
     var subscriptionPanel;
-    var live = liveData || { directPingMaps: {}, proxyLatencyMaps: {}, proxyState: {} };
+    var live = liveData || { proxyLatencyMaps: {}, proxyState: {} };
     var expandedCards = {};
     var activeTab = 'servers';
     var importedItems = [];
     var importedExpanded = {};
+    var selectedTargetSectionId = 'main';
 
     function getCardKey(card) {
       return [card.sectionId, card.optionName, String(card.itemIndex), card.rawUri].join('||');
@@ -740,6 +805,22 @@ return view.extend({
       });
     }
 
+    function hasSelectableImportedItems() {
+      return importedItems.some(function (item) {
+        return getImportedStatusLabel(item) === t('subscription_ready');
+      });
+    }
+
+    function areAllSelectableImportedItemsChecked() {
+      var selectable = importedItems.filter(function (item) {
+        return getImportedStatusLabel(item) === t('subscription_ready');
+      });
+
+      return !!selectable.length && selectable.every(function (item) {
+        return !!item.checked;
+      });
+    }
+
     function isUriInPending(rawUri, sectionId, optionName) {
       return Object.keys(pendingAdditions).some(function (pendingKey) {
         var item = pendingAdditions[pendingKey];
@@ -757,6 +838,45 @@ return view.extend({
       });
     }
 
+    function getAvailableTargetSections() {
+      var seen = {};
+      var sections = [];
+
+      collectProxyEntries().forEach(function (entry) {
+        if (entry.optionName !== 'selector_proxy_links' || seen[entry.sectionId]) {
+          return;
+        }
+        seen[entry.sectionId] = true;
+        sections.push(entry.sectionId);
+      });
+
+      sections.sort(function (a, b) {
+        if (a === 'main') {
+          return -1;
+        }
+        if (b === 'main') {
+          return 1;
+        }
+        return a.localeCompare(b);
+      });
+
+      if (!sections.length) {
+        sections.push('main');
+      }
+
+      return sections;
+    }
+
+    function ensureSelectedTargetSection() {
+      var sections = getAvailableTargetSections();
+
+      if (sections.indexOf(selectedTargetSectionId) < 0) {
+        selectedTargetSectionId = sections[0];
+      }
+
+      return sections;
+    }
+
     function updateActionButtons() {
       var hasPending = hasPendingRemovals() || hasPendingAdditions();
       if (saveApplyButton) {
@@ -770,6 +890,11 @@ return view.extend({
       if (subscriptionAddSelectedButton) {
         subscriptionAddSelectedButton.disabled = !hasImportedSelection();
         subscriptionAddSelectedButton.style.opacity = hasImportedSelection() ? '1' : '.55';
+      }
+      if (subscriptionSelectAllButton) {
+        subscriptionSelectAllButton.disabled = !hasSelectableImportedItems();
+        subscriptionSelectAllButton.style.opacity = hasSelectableImportedItems() ? '1' : '.55';
+        subscriptionSelectAllButton.textContent = areAllSelectableImportedItemsChecked() ? t('subscription_unselect_all') : t('subscription_select_all');
       }
     }
 
@@ -819,12 +944,46 @@ return view.extend({
       return list;
     }
 
+    function getGroupedRenderableCards() {
+      var groups = {};
+      var orderedSectionIds = [];
+
+      getRenderableCards().forEach(function (card) {
+        if (!groups[card.sectionId]) {
+          groups[card.sectionId] = [];
+          orderedSectionIds.push(card.sectionId);
+        }
+
+        groups[card.sectionId].push(card);
+      });
+
+      orderedSectionIds.sort(function (a, b) {
+        if (a === 'main') {
+          return -1;
+        }
+        if (b === 'main') {
+          return 1;
+        }
+        return a.localeCompare(b);
+      });
+
+      return orderedSectionIds.map(function (sectionId) {
+        return {
+          sectionId: sectionId,
+          cards: groups[sectionId]
+        };
+      });
+    }
+
     function getImportedStatusLabel(item) {
-      if (isUriInPending(item.rawUri, 'main', 'selector_proxy_links')) {
+      if (isUriInPending(item.rawUri, selectedTargetSectionId, 'selector_proxy_links')) {
         return t('subscription_pending');
       }
-      if (isUriInCards(item.rawUri, 'main', 'selector_proxy_links')) {
+      if (isUriInCards(item.rawUri, selectedTargetSectionId, 'selector_proxy_links')) {
         return t('subscription_duplicate');
+      }
+      if (isUnsupportedUri(item.rawUri)) {
+        return t('subscription_unsupported');
       }
       return t('subscription_ready');
     }
@@ -845,11 +1004,38 @@ return view.extend({
       (activeTab === 'servers' ? serversTabButton : subscriptionTabButton).style.color = '#f4f7ff';
     }
 
+    function rebuildSectionSelect() {
+      var sections = ensureSelectedTargetSection();
+      var selects = [sectionSelect, subscriptionSectionSelect];
+
+      if (!selects.some(function (select) { return !!select; })) {
+        return;
+      }
+
+      selects.forEach(function (select) {
+        if (!select) {
+          return;
+        }
+
+        select.innerHTML = '';
+        sections.forEach(function (sectionId) {
+          var option = el('option', { value: sectionId }, [sectionId]);
+          option.selected = sectionId === selectedTargetSectionId;
+          select.appendChild(option);
+        });
+      });
+    }
+
     function stageUri(rawUri, sectionId, optionName) {
       var key;
 
       if (!looksLikeProxyUri(rawUri)) {
         setInfo(t('add_invalid'), true);
+        return false;
+      }
+
+      if (isUnsupportedUri(rawUri)) {
+        setInfo(t('add_unsupported'), true);
         return false;
       }
 
@@ -872,11 +1058,12 @@ return view.extend({
     }
 
     function rebuildCards() {
-      var renderCards = getRenderableCards();
+      var renderGroups = getGroupedRenderableCards();
 
+      rebuildSectionSelect();
       cardsContainer.innerHTML = '';
 
-      if (!renderCards.length) {
+      if (!renderGroups.length) {
         cardsContainer.appendChild(el('div', {
           style: 'padding:14px;border-radius:14px;background:#171d28;border:1px solid #2d3749;color:#aab8cf;'
         }, [t('empty')]));
@@ -884,127 +1071,112 @@ return view.extend({
         return;
       }
 
-      renderCards.forEach(function (card) {
-        var key = getCardKey(card);
-        var pendingDelete = !!pendingRemovals[key];
-        var pendingAddition = !!card.isPendingAddition;
-        var confirmText = t('delete_confirm', {
-          name: card.displayName,
-          section: card.sectionId
-        });
-        var deleteButton = el('button', {
-          type: 'button',
-          title: t('delete_title'),
-          class: 'podkop-delete-btn'
-        }, ['🗑']);
-        var pingButton = el('button', {
-          type: 'button',
-          title: t('ping'),
-          class: 'podkop-delete-btn'
-        }, ['↻']);
-        var detailsButton = el('button', {
-          type: 'button',
-          title: t('details'),
-          class: 'podkop-delete-btn'
-        }, [expandedCards[key] ? '👁' : '👁']);
-        var selectButton = el('button', {
-          type: 'button',
-          title: t('select'),
-          class: 'podkop-delete-btn'
-        }, ['✓']);
-        var detailsBlock;
-        var statusNodes = [
-          el('span', {
-            style: 'display:inline-flex;align-items:center;justify-content:center;height:22px;padding:0 8px;border-radius:999px;border:1px solid rgba(143,162,192,.22);background:rgba(143,162,192,.08);color:' + card.statusColor + ';font-size:11px;font-weight:700;white-space:nowrap;'
-          }, [card.latency != null ? (card.statusLabel + ' • ' + card.latency + ' ms') : card.statusLabel])
-        ];
+      renderGroups.forEach(function (group) {
+        var groupGrid = el('div', { class: 'podkop-lite-grid' }, []);
 
-        if (card.isActive) {
-          statusNodes.push(el('span', {
-            style: 'display:inline-flex;align-items:center;justify-content:center;height:22px;padding:0 8px;border-radius:999px;border:1px solid rgba(91,168,118,.34);background:rgba(66,122,87,.14);color:#9ff0b6;font-size:11px;font-weight:700;white-space:nowrap;'
-          }, [t('active')]));
-        }
+        group.cards.forEach(function (card) {
+          var key = getCardKey(card);
+          var pendingDelete = !!pendingRemovals[key];
+          var pendingAddition = !!card.isPendingAddition;
+          var confirmText = t('delete_confirm', {
+            name: card.displayName,
+            section: card.sectionId
+          });
+          var deleteButton = el('button', {
+            type: 'button',
+            title: t('delete_title'),
+            class: 'podkop-delete-btn'
+          }, ['🗑']);
+          var pingButton = el('button', {
+            type: 'button',
+            title: t('ping'),
+            class: 'podkop-delete-btn'
+          }, ['↻']);
+          var detailsButton = el('button', {
+            type: 'button',
+            title: t('details'),
+            class: 'podkop-delete-btn'
+          }, [expandedCards[key] ? '👁' : '👁']);
+          var selectButton = el('button', {
+            type: 'button',
+            title: t('select'),
+            class: 'podkop-delete-btn'
+          }, ['✓']);
+          var detailsBlock;
+          var statusNodes = [
+            el('span', {
+              style: 'display:inline-flex;align-items:center;justify-content:center;height:22px;padding:0 8px;border-radius:999px;border:1px solid rgba(143,162,192,.22);background:rgba(143,162,192,.08);color:' + card.statusColor + ';font-size:11px;font-weight:700;white-space:nowrap;'
+            }, [card.latency != null ? (card.statusLabel + ' • ' + card.latency + ' ms') : card.statusLabel])
+          ];
 
-        if (pendingDelete) {
-          statusNodes.push(el('span', {
-            style: 'display:inline-flex;align-items:center;justify-content:center;height:22px;padding:0 8px;border-radius:999px;border:1px solid rgba(255,107,107,.32);background:rgba(170,55,55,.12);color:#ff8f8f;font-size:11px;font-weight:700;white-space:nowrap;'
-          }, [t('pending_delete')]));
-        }
-
-        if (pendingAddition) {
-          statusNodes.push(el('span', {
-            style: 'display:inline-flex;align-items:center;justify-content:center;height:22px;padding:0 8px;border-radius:999px;border:1px solid rgba(91,168,118,.34);background:rgba(66,122,87,.14);color:#9ff0b6;font-size:11px;font-weight:700;white-space:nowrap;'
-          }, [t('pending_add')]));
-        }
-
-        detailsButton.addEventListener('click', function (ev) {
-          ev.preventDefault();
-          ev.stopPropagation();
-          expandedCards[key] = !expandedCards[key];
-          rebuildCards();
-        });
-
-        deleteButton.addEventListener('click', function (ev) {
-          ev.preventDefault();
-          ev.stopPropagation();
-
-          if (pendingAddition) {
-            delete pendingAdditions[key];
-            setInfo('', false);
-            rebuildCards();
-            return;
+          if (card.isActive) {
+            statusNodes.push(el('span', {
+              style: 'display:inline-flex;align-items:center;justify-content:center;height:22px;padding:0 8px;border-radius:999px;border:1px solid rgba(91,168,118,.34);background:rgba(66,122,87,.14);color:#9ff0b6;font-size:11px;font-weight:700;white-space:nowrap;'
+            }, [t('active')]));
           }
 
           if (pendingDelete) {
-            delete pendingRemovals[key];
+            statusNodes.push(el('span', {
+              style: 'display:inline-flex;align-items:center;justify-content:center;height:22px;padding:0 8px;border-radius:999px;border:1px solid rgba(255,107,107,.32);background:rgba(170,55,55,.12);color:#ff8f8f;font-size:11px;font-weight:700;white-space:nowrap;'
+            }, [t('pending_delete')]));
+          }
+
+          if (pendingAddition) {
+            statusNodes.push(el('span', {
+              style: 'display:inline-flex;align-items:center;justify-content:center;height:22px;padding:0 8px;border-radius:999px;border:1px solid rgba(91,168,118,.34);background:rgba(66,122,87,.14);color:#9ff0b6;font-size:11px;font-weight:700;white-space:nowrap;'
+            }, [t('pending_add')]));
+          }
+
+          detailsButton.addEventListener('click', function (ev) {
+            ev.preventDefault();
+            ev.stopPropagation();
+            expandedCards[key] = !expandedCards[key];
+            rebuildCards();
+          });
+
+          deleteButton.addEventListener('click', function (ev) {
+            ev.preventDefault();
+            ev.stopPropagation();
+
+            if (pendingAddition) {
+              delete pendingAdditions[key];
+              setInfo('', false);
+              rebuildCards();
+              return;
+            }
+
+            if (pendingDelete) {
+              delete pendingRemovals[key];
+              setInfo('', false);
+              rebuildCards();
+              return;
+            }
+
+            if (!window.confirm(confirmText)) {
+              return;
+            }
+
+            pendingRemovals[key] = {
+              sectionId: card.sectionId,
+              optionName: card.optionName,
+              itemIndex: card.itemIndex,
+              rawUri: card.rawUri,
+              displayName: card.displayName
+            };
             setInfo('', false);
             rebuildCards();
-            return;
-          }
+          });
 
-          if (!window.confirm(confirmText)) {
-            return;
-          }
-
-          pendingRemovals[key] = {
-            sectionId: card.sectionId,
-            optionName: card.optionName,
-            itemIndex: card.itemIndex,
-            rawUri: card.rawUri,
-            displayName: card.displayName
-          };
-          setInfo('', false);
-          rebuildCards();
-        });
-
-        pingButton.addEventListener('click', function (ev) {
-          ev.preventDefault();
-          ev.stopPropagation();
-          pingButton.disabled = true;
-          setInfo(t('pinging'), false);
-          pingTargetHost(card.pingTarget)
-            .then(function (delay) {
-              if (delay != null) {
-                card.latency = delay;
-                card.statusLabel = t('status_ok');
-                card.statusColor = '#7effc2';
-                return;
-              }
-
-              if (!card.runtimeNodeName) {
-                card.latency = null;
-                card.statusLabel = t('status_dead');
-                card.statusColor = '#ff8f8f';
-                return;
-              }
-
-              return fs.exec('/usr/bin/podkop', ['clash_api', 'get_proxy_latency', card.runtimeNodeName, '3000'])
-                .then(function (res) {
-                  var payload = parseJsonSafe((res && res.stdout) || '{}', {});
-                  var proxyDelay = normalizeLatency(payload.delay);
-
-                  if (proxyDelay != null) {
-                    card.latency = proxyDelay;
+          pingButton.addEventListener('click', function (ev) {
+            ev.preventDefault();
+            ev.stopPropagation();
+            pingButton.disabled = true;
+            setInfo('', false);
+            if (!card.runtimeNodeName) {
+              pingTargetHost(card.pingTarget)
+                .then(function (delay) {
+                  if (delay != null) {
+                    card.latency = delay;
                     card.statusLabel = t('status_ok');
                     card.statusColor = '#7effc2';
                   } else {
@@ -1012,89 +1184,130 @@ return view.extend({
                     card.statusLabel = t('status_dead');
                     card.statusColor = '#ff8f8f';
                   }
+                  setInfo('', false);
+                  rebuildCards();
+                })
+                .catch(function (err) {
+                  console.error('Podkop Dashboard ping staged card failed', err, card);
+                  setInfo(t('delete_error'), true);
+                })
+                .finally(function () {
+                  pingButton.disabled = false;
                 });
-            })
-            .then(function () {
-              setInfo('', false);
-              rebuildCards();
-            })
-            .catch(function (err) {
-              console.error('Podkop Dashboard ping card failed', err, card);
-              setInfo(t('delete_error'), true);
-            })
-            .finally(function () {
-              pingButton.disabled = false;
-            });
-        });
+              return;
+            }
 
-        selectButton.addEventListener('click', function (ev) {
-          ev.preventDefault();
-          ev.stopPropagation();
-          if (!card.runtimeNodeName || card.isPendingAddition) {
-            return;
-          }
-          selectButton.disabled = true;
-          setInfo(t('selecting'), false);
-          fs.exec('/usr/bin/podkop', ['clash_api', 'set_group_proxy', 'main-out', card.runtimeNodeName])
-            .then(function (res) {
-              var payload = parseJsonSafe((res && res.stdout) || '{}', {});
-              if (payload.success !== true) {
-                throw new Error('set_group_proxy failed');
-              }
-              cards.forEach(function (item) {
-                item.isActive = item.runtimeNodeName === card.runtimeNodeName;
+            fs.exec('/usr/bin/podkop', ['clash_api', 'get_proxy_latency', card.runtimeNodeName, '3000'])
+              .then(function (res) {
+                var payload = parseJsonSafe((res && res.stdout) || '{}', {});
+                var proxyDelay = normalizeLatency(payload.delay);
+
+                if (proxyDelay != null) {
+                  card.latency = proxyDelay;
+                  card.statusLabel = t('status_ok');
+                  card.statusColor = '#7effc2';
+                } else {
+                  card.latency = null;
+                  card.statusLabel = t('status_dead');
+                  card.statusColor = '#ff8f8f';
+                }
+              })
+              .then(function () {
+                setInfo('', false);
+                rebuildCards();
+              })
+              .catch(function (err) {
+                console.error('Podkop Dashboard ping card failed', err, card);
+                setInfo(t('delete_error'), true);
+              })
+              .finally(function () {
+                pingButton.disabled = false;
               });
-              setInfo(t('selected_ok'), false);
-              rebuildCards();
-            })
-            .catch(function (err) {
-              console.error('Podkop Dashboard select failed', err, card);
-              setInfo(t('delete_error'), true);
-            })
-            .finally(function () {
-              selectButton.disabled = false;
-            });
+          });
+
+          selectButton.addEventListener('click', function (ev) {
+            ev.preventDefault();
+            ev.stopPropagation();
+            if (!card.runtimeNodeName || card.isPendingAddition) {
+              return;
+            }
+            selectButton.disabled = true;
+            setInfo(t('selecting'), false);
+            fs.exec('/usr/bin/podkop', ['clash_api', 'set_group_proxy', card.sectionId + '-out', card.runtimeNodeName])
+              .then(function (res) {
+                var payload = parseJsonSafe((res && res.stdout) || '{}', {});
+                if (payload.success !== true) {
+                  throw new Error('set_group_proxy failed');
+                }
+                cards.forEach(function (item) {
+                  if (item.sectionId === card.sectionId) {
+                    item.isActive = item.runtimeNodeName === card.runtimeNodeName;
+                  }
+                });
+                setInfo(t('selected_ok'), false);
+                rebuildCards();
+              })
+              .catch(function (err) {
+                console.error('Podkop Dashboard select failed', err, card);
+                setInfo(t('delete_error'), true);
+              })
+              .finally(function () {
+                selectButton.disabled = false;
+              });
+          });
+
+          groupGrid.appendChild(el('div', {
+            class: 'podkop-lite-card',
+            style: pendingDelete ? 'opacity:.58;border-color:#7b3a3a;' : (pendingAddition ? 'border-color:#2f6d4a;' : '')
+          }, [
+            el('div', {
+              style: 'display:flex;align-items:flex-start;justify-content:space-between;gap:10px;margin-bottom:8px;'
+            }, [
+              el('div', { style: 'min-width:0;flex:1 1 auto;' }, [
+                el('div', {
+                  style: 'display:flex;align-items:flex-start;gap:8px;justify-content:space-between;'
+                }, [
+                  el('div', {
+                    style: 'font-size:15px;font-weight:700;line-height:1.25;color:#f4f7ff;word-break:break-word;'
+                  }, [card.displayName]),
+                  el('div', {
+                    style: 'display:flex;align-items:center;gap:4px;flex:none;'
+                  }, [detailsButton, pingButton, selectButton, deleteButton])
+                ]),
+                el('div', {
+                  style: 'margin-top:6px;display:flex;align-items:center;gap:8px;flex-wrap:wrap;'
+                }, [
+                  el('span', {
+                    style: 'display:inline-flex;align-items:center;justify-content:center;height:22px;padding:0 8px;border-radius:999px;border:1px solid #31425d;background:#202838;color:#9fc0ff;font-size:11px;font-weight:700;white-space:nowrap;'
+                  }, [card.protocol])
+                ].concat(statusNodes))
+              ])
+            ]),
+            (detailsBlock = el('div', {
+              style: expandedCards[key] ? 'display:block;margin-top:8px;' : 'display:none;margin-top:8px;'
+            }, [
+              el('div', { class: 'podkop-lite-uri' }, [
+                el('div', { style: 'color:#7f93b2;margin-bottom:3px;' }, [t('raw_uri') + ':']),
+                el('div', {}, [card.rawUri])
+              ])
+            ]))
+          ]));
         });
 
         cardsContainer.appendChild(el('div', {
-          class: 'podkop-lite-card',
-          style: pendingDelete ? 'opacity:.58;border-color:#7b3a3a;' : (pendingAddition ? 'border-color:#2f6d4a;' : '')
+          style: 'margin-bottom:18px;'
         }, [
           el('div', {
-            style: 'display:flex;align-items:flex-start;justify-content:space-between;gap:10px;margin-bottom:8px;'
+            style: 'display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px;padding:0 2px;'
           }, [
-            el('div', { style: 'min-width:0;flex:1 1 auto;' }, [
-              el('div', {
-                style: 'display:flex;align-items:flex-start;gap:8px;justify-content:space-between;'
-              }, [
-                el('div', {
-                  style: 'font-size:15px;font-weight:700;line-height:1.25;color:#f4f7ff;word-break:break-word;'
-                }, [card.displayName]),
-                el('div', {
-                  style: 'display:flex;align-items:center;gap:4px;flex:none;'
-                }, [detailsButton, pingButton, selectButton, deleteButton])
-              ]),
-              el('div', {
-                style: 'margin-top:6px;display:flex;align-items:center;gap:8px;flex-wrap:wrap;'
-              }, [
-                el('span', {
-                  style: 'display:inline-flex;align-items:center;justify-content:center;height:22px;padding:0 8px;border-radius:999px;border:1px solid #31425d;background:#202838;color:#9fc0ff;font-size:11px;font-weight:700;white-space:nowrap;'
-                }, [card.protocol])
-              ].concat(statusNodes))
-            ])
+            el('div', {
+              style: 'font-size:16px;font-weight:800;color:#f4f7ff;'
+            }, ['Section: ' + group.sectionId]),
+            el('div', {
+              style: 'font-size:12px;color:#90a2bf;'
+            }, [String(group.cards.length) + ' server(s)'])
           ]),
-          (detailsBlock = el('div', {
-            style: expandedCards[key] ? 'display:block;margin-top:8px;' : 'display:none;margin-top:8px;'
-          }, [
-            metaLine(t('section'), card.sectionId),
-            metaLine(t('field'), card.optionName),
-            metaLine(t('item'), pendingAddition ? t('pending_add') : (card.optionName === 'proxy_string' && card.sourceCount <= 1 ? t('single') : String(card.itemIndex))),
-            metaLine(t('status'), card.latency != null ? (card.statusLabel + ' • ' + card.latency + ' ms') : card.statusLabel),
-            el('div', { class: 'podkop-lite-uri' }, [
-              el('div', { style: 'color:#7f93b2;margin-bottom:3px;' }, [t('raw_uri') + ':']),
-              el('div', {}, [card.rawUri])
-            ])
-          ]))
+          groupGrid
         ]));
       });
 
@@ -1143,8 +1356,17 @@ return view.extend({
           ev.preventDefault();
           ev.stopPropagation();
           pingButton.disabled = true;
-          setInfo(t('pinging'), false);
-          pingTargetHost(item.pingTarget)
+          setInfo('', false);
+          if (isUnsupportedUri(item.rawUri)) {
+            item.latency = null;
+            item.statusLabel = t('status_unsupported');
+            item.statusColor = '#ffb86b';
+            rebuildImportedList();
+            pingButton.disabled = false;
+            return;
+          }
+
+          pingTargetHost(item.pingTarget, { count: 1, timeout: 1 })
             .then(function (delay) {
               if (delay != null) {
                 item.latency = delay;
@@ -1170,7 +1392,7 @@ return view.extend({
         addImportButton.addEventListener('click', function (ev) {
           ev.preventDefault();
           ev.stopPropagation();
-          if (stageUri(item.rawUri, 'main', 'selector_proxy_links')) {
+          if (stageUri(item.rawUri, selectedTargetSectionId, 'selector_proxy_links')) {
             setInfo(t('subscription_added'), false);
             rebuildCards();
             rebuildImportedList();
@@ -1328,7 +1550,7 @@ return view.extend({
 
     function handleAddServer() {
       var rawUri = text(addInput && addInput.value);
-      var sectionId = 'main';
+      var sectionId = selectedTargetSectionId;
       var optionName = 'selector_proxy_links';
       if (!stageUri(rawUri, sectionId, optionName)) {
         return;
@@ -1358,7 +1580,7 @@ return view.extend({
           latency: null,
           statusLabel: t('status_unknown'),
           statusColor: '#90a2bf',
-          checked: !isUriInCards(uri, 'main', 'selector_proxy_links') && !isUriInPending(uri, 'main', 'selector_proxy_links')
+          checked: !isUriInCards(uri, selectedTargetSectionId, 'selector_proxy_links') && !isUriInPending(uri, selectedTargetSectionId, 'selector_proxy_links')
         };
       });
     }
@@ -1420,7 +1642,7 @@ return view.extend({
       }
 
       importedItems.forEach(function (item) {
-        if (item.checked && stageUri(item.rawUri, 'main', 'selector_proxy_links')) {
+        if (item.checked && stageUri(item.rawUri, selectedTargetSectionId, 'selector_proxy_links')) {
           added++;
         }
       });
@@ -1437,33 +1659,75 @@ return view.extend({
     }
 
     function handlePingAllImported() {
-      var chain = Promise.resolve();
+      var candidates;
+      var concurrency = 5;
+      var active = 0;
+      var index = 0;
+      var completed = 0;
+
+      function finishOne() {
+        completed++;
+        if (completed % concurrency === 0 || completed === candidates.length) {
+          rebuildImportedList();
+        }
+      }
+
+      function runNext(resolve) {
+        while (active < concurrency && index < candidates.length) {
+          (function (item) {
+            active++;
+            index++;
+            pingTargetHost(item.pingTarget, { count: 1, timeout: 1 }).then(function (delay) {
+              if (delay != null) {
+                item.latency = delay;
+                item.statusLabel = t('status_ok');
+                item.statusColor = '#7effc2';
+              } else {
+                item.latency = null;
+                item.statusLabel = t('status_dead');
+                item.statusColor = '#ff8f8f';
+              }
+            }).catch(function () {
+              item.latency = null;
+              item.statusLabel = t('status_dead');
+              item.statusColor = '#ff8f8f';
+            }).finally(function () {
+              active--;
+              finishOne();
+              if (index >= candidates.length && active === 0) {
+                resolve();
+                return;
+              }
+              runNext(resolve);
+            });
+          })(candidates[index]);
+        }
+      }
 
       if (!importedItems.length) {
         setInfo(t('subscription_none'), true);
         return;
       }
 
-      subscriptionPingAllButton.disabled = true;
-      setInfo(t('pinging'), false);
-
-      importedItems.forEach(function (item) {
-        chain = chain.then(function () {
-          return pingTargetHost(item.pingTarget).then(function (delay) {
-            if (delay != null) {
-              item.latency = delay;
-              item.statusLabel = t('status_ok');
-              item.statusColor = '#7effc2';
-            } else {
-              item.latency = null;
-              item.statusLabel = t('status_dead');
-              item.statusColor = '#ff8f8f';
-            }
-          });
-        });
+      candidates = importedItems.filter(function (item) {
+        var status = getImportedStatusLabel(item);
+        return status !== t('subscription_duplicate') &&
+          status !== t('subscription_pending') &&
+          status !== t('subscription_unsupported');
       });
 
-      chain.then(function () {
+      if (!candidates.length) {
+        setInfo('', false);
+        rebuildImportedList();
+        return;
+      }
+
+      subscriptionPingAllButton.disabled = true;
+      setInfo('', false);
+
+      new Promise(function (resolve) {
+        runNext(resolve);
+      }).then(function () {
         setInfo('', false);
         rebuildImportedList();
       }).catch(function (err) {
@@ -1474,9 +1738,22 @@ return view.extend({
       });
     }
 
+    function handleToggleSelectAllImported() {
+      var shouldCheck = !areAllSelectableImportedItemsChecked();
+
+      importedItems.forEach(function (item) {
+        if (getImportedStatusLabel(item) === t('subscription_ready')) {
+          item.checked = shouldCheck;
+        }
+      });
+
+      rebuildImportedList();
+    }
+
     root.appendChild(el('style', {}, [
-      '.podkop-lite-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:10px;}',
-      '.podkop-lite-card{background:linear-gradient(180deg,#1c2432 0%,#171d28 100%);border:1px solid #2d3749;border-radius:14px;padding:12px 13px;min-width:0;}',
+      '.podkop-lite-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,300px));gap:10px;justify-content:flex-start;}',
+      '.podkop-section-stack{display:flex;flex-direction:column;gap:18px;}',
+      '.podkop-lite-card{background:linear-gradient(180deg,#1c2432 0%,#171d28 100%);border:1px solid #2d3749;border-radius:14px;padding:12px 13px;min-width:0;max-width:100%;}',
       '.podkop-lite-uri{margin-top:10px;padding-top:9px;border-top:1px solid rgba(143,162,192,.14);font-size:11px;line-height:1.35;color:#90a2bf;word-break:break-all;}',
       '.podkop-delete-btn{width:24px;min-width:24px;height:24px;padding:0;border:0;border-radius:8px;background:transparent;color:#91a2bf;cursor:pointer;font-size:14px;line-height:1;transition:color .12s ease,background .12s ease;}',
       '.podkop-delete-btn:hover{color:#ff6b6b;background:rgba(170,55,55,.12);}',
@@ -1486,7 +1763,7 @@ return view.extend({
     ]));
 
     try {
-      cards = collectCards((live && live.directPingMaps) || {}, (live && live.proxyLatencyMaps) || {}, (live && live.proxyState) || {});
+      cards = collectCards({}, (live && live.proxyLatencyMaps) || {}, (live && live.proxyState) || {});
     } catch (e) {
       return el('div', {
         style: 'padding:16px;border-radius:14px;background:#171d28;border:1px solid #7b3a3a;color:#ffb4b4;'
@@ -1518,6 +1795,14 @@ return view.extend({
         el('div', {
           style: 'display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:14px;'
         }, [
+          el('label', {
+            style: 'display:flex;align-items:center;gap:8px;color:#cbd8ea;font-size:13px;font-weight:700;'
+          }, [
+            t('target_section'),
+            (sectionSelect = el('select', {
+              style: 'height:36px;padding:0 10px;border:1px solid #31425d;border-radius:10px;background:#121823;color:#e8eefc;font-size:13px;min-width:120px;'
+            }, []))
+          ]),
           (addInput = el('input', {
             type: 'text',
             placeholder: t('new_uri_placeholder'),
@@ -1542,7 +1827,7 @@ return view.extend({
             style: 'height:34px;padding:0 14px;border:1px solid #42526a;border-radius:10px;background:#202838;color:#cbd8ea;font-size:13px;font-weight:700;cursor:pointer;'
           }, [t('reset')]))
         ]),
-        (cardsContainer = el('div', { class: 'podkop-lite-grid' }, cards.length ? [] : [
+        (cardsContainer = el('div', { class: 'podkop-section-stack' }, cards.length ? [] : [
           el('div', {
             style: 'padding:14px;border-radius:14px;background:#171d28;border:1px solid #2d3749;color:#aab8cf;'
           }, [t('empty')])
@@ -1550,6 +1835,18 @@ return view.extend({
       ])),
       (subscriptionPanel = el('div', { style: 'display:none;' }, [
         el('div', { style: 'font-size:16px;font-weight:700;color:#f4f7ff;margin-bottom:10px;' }, [t('subscription_title')]),
+        el('div', {
+          style: 'display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:14px;'
+        }, [
+          el('label', {
+            style: 'display:flex;align-items:center;gap:8px;color:#cbd8ea;font-size:13px;font-weight:700;'
+          }, [
+            t('target_section'),
+            (subscriptionSectionSelect = el('select', {
+              style: 'height:36px;padding:0 10px;border:1px solid #31425d;border-radius:10px;background:#121823;color:#e8eefc;font-size:13px;min-width:120px;'
+            }, []))
+          ])
+        ]),
         (subscriptionInput = el('textarea', {
           placeholder: t('subscription_placeholder'),
           style: 'display:block;width:100%;min-height:120px;resize:vertical;padding:10px 12px;border:1px solid #31425d;border-radius:10px;background:#121823;color:#e8eefc;font-size:13px;line-height:1.45;margin-bottom:14px;'
@@ -1563,6 +1860,10 @@ return view.extend({
             type: 'button',
             style: 'height:34px;padding:0 14px;border:1px solid #42526a;border-radius:10px;background:#202838;color:#cbd8ea;font-size:13px;font-weight:700;cursor:pointer;'
           }, [t('subscription_ping_all')])),
+          (subscriptionSelectAllButton = el('button', {
+            type: 'button',
+            style: 'height:34px;padding:0 14px;border:1px solid #42526a;border-radius:10px;background:#202838;color:#cbd8ea;font-size:13px;font-weight:700;cursor:pointer;'
+          }, [t('subscription_select_all')])),
           (subscriptionAddSelectedButton = el('button', {
             type: 'button',
             style: 'height:34px;padding:0 14px;border:1px solid #2f6d4a;border-radius:10px;background:#1f3b2c;color:#d8ffe3;font-size:13px;font-weight:700;cursor:pointer;'
@@ -1622,6 +1923,12 @@ return view.extend({
       handlePingAllImported();
     });
 
+    subscriptionSelectAllButton.addEventListener('click', function (ev) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      handleToggleSelectAllImported();
+    });
+
     subscriptionAddSelectedButton.addEventListener('click', function (ev) {
       ev.preventDefault();
       ev.stopPropagation();
@@ -1635,8 +1942,8 @@ return view.extend({
       setInfo(t('pinging'), false);
       loadLiveData()
         .then(function (fresh) {
-          live = fresh || { directPingMaps: {}, proxyLatencyMaps: {}, proxyState: {} };
-          cards = collectCards((live && live.directPingMaps) || {}, (live && live.proxyLatencyMaps) || {}, (live && live.proxyState) || {});
+          live = fresh || { proxyLatencyMaps: {}, proxyState: {} };
+          cards = collectCards({}, (live && live.proxyLatencyMaps) || {}, (live && live.proxyState) || {});
           setInfo('', false);
           rebuildCards();
         })
@@ -1661,6 +1968,24 @@ return view.extend({
         ev.preventDefault();
         handleParseSubscription();
       }
+    });
+
+    function handleTargetSectionChange(value) {
+      selectedTargetSectionId = text(value, 'main');
+      importedItems = normalizeImportedItems(importedItems.map(function (item) {
+        return item.rawUri;
+      }));
+      setInfo('', false);
+      rebuildImportedList();
+      rebuildCards();
+    }
+
+    sectionSelect.addEventListener('change', function (ev) {
+      handleTargetSectionChange(ev.target.value);
+    });
+
+    subscriptionSectionSelect.addEventListener('change', function (ev) {
+      handleTargetSectionChange(ev.target.value);
     });
 
     resetButton.addEventListener('click', function (ev) {

@@ -5,10 +5,14 @@ set -eu
 REPO_OWNER="${REPO_OWNER:-rosenholt}"
 REPO_NAME="${REPO_NAME:-podkop-alt-dashboard}"
 RAW_BASE_URL="https://github.com/${REPO_OWNER}/${REPO_NAME}/raw/main"
-VIEW_URL="${RAW_BASE_URL}/packages/luci-app-podkop-alt-dashboard/htdocs/luci-static/resources/view/podkop_alt_dashboard/main.js"
+VIEW_LEGACY_URL="${RAW_BASE_URL}/packages/luci-app-podkop-alt-dashboard/htdocs/luci-static/resources/view/podkop_alt_dashboard/main.js"
+VIEW_URL="${RAW_BASE_URL}/packages/luci-app-podkop-alt-dashboard/htdocs/luci-static/resources/view/podkop_alt_dashboard/main_v2.js"
 MENU_URL="${RAW_BASE_URL}/packages/luci-app-podkop-alt-dashboard/root/usr/share/luci/menu.d/luci-app-podkop-alt-dashboard.json"
-VIEW_DST="/www/luci-static/resources/view/podkop_alt_dashboard/main.js"
+ACL_URL="${RAW_BASE_URL}/packages/luci-app-podkop-alt-dashboard/root/usr/share/rpcd/acl.d/luci-app-podkop-alt-dashboard.json"
+VIEW_LEGACY_DST="/www/luci-static/resources/view/podkop_alt_dashboard/main.js"
+VIEW_DST="/www/luci-static/resources/view/podkop_alt_dashboard/main_v2.js"
 MENU_DST="/usr/share/luci/menu.d/luci-app-podkop-alt-dashboard.json"
+ACL_DST="/usr/share/rpcd/acl.d/luci-app-podkop-alt-dashboard.json"
 
 log() {
   printf '%s\n' "$*" >&2
@@ -48,11 +52,13 @@ main() {
   require_podkop
   require_luci
 
-  mkdir -p /www/luci-static/resources/view/podkop_alt_dashboard /usr/share/luci/menu.d
+  mkdir -p /www/luci-static/resources/view/podkop_alt_dashboard /usr/share/luci/menu.d /usr/share/rpcd/acl.d
 
   log "Deploying Podkop Alt Dashboard files..."
+  fetch_text "$VIEW_LEGACY_URL" > "$VIEW_LEGACY_DST" || fail "Failed to download legacy dashboard view."
   fetch_text "$VIEW_URL" > "$VIEW_DST" || fail "Failed to download dashboard view."
   fetch_text "$MENU_URL" > "$MENU_DST" || fail "Failed to download LuCI menu file."
+  fetch_text "$ACL_URL" > "$ACL_DST" || fail "Failed to download rpcd ACL file."
 
   rm -f /usr/share/luci/menu.d/luci-app-obhodiq.json
   rm -f /www/luci-static/resources/view/obhodiq/podkop_dashboard.js

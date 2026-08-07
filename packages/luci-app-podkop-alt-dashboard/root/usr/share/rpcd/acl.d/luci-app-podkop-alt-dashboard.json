@@ -1,0 +1,35 @@
+{
+  "luci-app-podkop-alt-dashboard": {
+    "description": "Grant UCI and exec access to Podkop Alt Dashboard",
+    "read": {
+      "file": {
+        "/etc/init.d/podkop": [
+          "exec"
+        ],
+        "/usr/bin/podkop": [
+          "exec"
+        ],
+        "/bin/busybox": [
+          "exec"
+        ],
+        "/usr/bin/wget": [
+          "exec"
+        ],
+        "/bin/uclient-fetch": [
+          "exec"
+        ],
+        "/usr/bin/curl": [
+          "exec"
+        ]
+      },
+      "uci": [
+        "podkop"
+      ]
+    },
+    "write": {
+      "uci": [
+        "podkop"
+      ]
+    }
+  }
+}

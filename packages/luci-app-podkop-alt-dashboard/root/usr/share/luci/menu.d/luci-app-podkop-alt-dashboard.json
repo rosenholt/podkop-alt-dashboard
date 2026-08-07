@@ -4,7 +4,7 @@
     "order": 95,
     "action": {
       "type": "view",
-      "path": "podkop_alt_dashboard/main"
+      "path": "podkop_alt_dashboard/main_v2"
     },
     "depends": {
       "acl": [ "luci-base" ]
