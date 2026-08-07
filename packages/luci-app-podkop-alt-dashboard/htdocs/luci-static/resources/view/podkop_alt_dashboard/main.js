@@ -45,7 +45,28 @@ var I18N = {
     new_uri_placeholder: 'Paste vless://, hysteria2://, ...',
     add_invalid: 'Enter a valid proxy URI',
     add_duplicate: 'This URI is already present in the section',
-    add_staged: 'URI added to pending changes'
+    add_staged: 'URI added to pending changes',
+    tab_servers: 'Servers',
+    tab_subscription: 'Import subscription',
+    subscription_title: 'Add from subscription',
+    subscription_placeholder: 'Paste subscription URL, base64, or URI list',
+    parse_subscription: 'Parse',
+    clear_subscription: 'Clear',
+    subscription_empty: 'Paste subscription URL or content',
+    subscription_invalid: 'Could not parse subscription',
+    subscription_loading: 'Loading subscription...',
+    subscription_loaded: 'Subscription parsed',
+    subscription_add_selected: 'Add selected',
+    subscription_ping_all: 'Ping all',
+    subscription_none: 'No servers found in subscription',
+    subscription_duplicate: 'Already present',
+    subscription_pending: 'Already pending',
+    subscription_ready: 'Ready to add',
+    subscription_selected: 'Selected',
+    subscription_added: 'Added to pending changes',
+    subscription_added_count: 'Added {count} server(s) to pending changes',
+    subscription_fetch_error: 'Could not load subscription',
+    subscription_checked_only: 'Select at least one server'
   },
   ru: {
     title: 'Podkop Dashboard',
@@ -88,7 +109,28 @@ var I18N = {
     new_uri_placeholder: 'Вставь vless://, hysteria2://, ...',
     add_invalid: 'Введи корректный proxy URI',
     add_duplicate: 'Такой URI уже есть в секции',
-    add_staged: 'URI добавлен в отложенные изменения'
+    add_staged: 'URI добавлен в отложенные изменения',
+    tab_servers: 'Серверы',
+    tab_subscription: 'Импорт подписки',
+    subscription_title: 'Добавить из подписки',
+    subscription_placeholder: 'Вставь ссылку, base64 или список URI',
+    parse_subscription: 'Разобрать',
+    clear_subscription: 'Очистить',
+    subscription_empty: 'Вставь ссылку или содержимое подписки',
+    subscription_invalid: 'Не удалось разобрать подписку',
+    subscription_loading: 'Загружаю подписку...',
+    subscription_loaded: 'Подписка разобрана',
+    subscription_add_selected: 'Добавить выбранные',
+    subscription_ping_all: 'Пинг всех',
+    subscription_none: 'В подписке не найдено серверов',
+    subscription_duplicate: 'Уже есть',
+    subscription_pending: 'Уже в pending',
+    subscription_ready: 'Можно добавить',
+    subscription_selected: 'Выбран',
+    subscription_added: 'Добавлено в pending',
+    subscription_added_count: 'В pending добавлено серверов: {count}',
+    subscription_fetch_error: 'Не удалось загрузить подписку',
+    subscription_checked_only: 'Выбери хотя бы один сервер'
   }
 };
 
@@ -290,6 +332,102 @@ function parseJsonSafe(value, fallback) {
   }
 }
 
+function isLikelyUrl(value) {
+  return /^https?:\/\//i.test(text(value));
+}
+
+function decodeBase64Text(value) {
+  var normalized = text(value).replace(/\s+/g, '');
+  var binary;
+  var bytes;
+  var i;
+
+  if (!normalized || !/^[A-Za-z0-9+/=]+$/.test(normalized) || normalized.length % 4 !== 0) {
+    return '';
+  }
+
+  try {
+    binary = window.atob(normalized);
+  } catch (e) {
+    return '';
+  }
+
+  if (typeof TextDecoder !== 'undefined') {
+    bytes = new Uint8Array(binary.length);
+    for (i = 0; i < binary.length; i++) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    try {
+      return new TextDecoder('utf-8').decode(bytes);
+    } catch (e2) {
+    }
+  }
+
+  try {
+    return decodeURIComponent(Array.prototype.map.call(binary, function (ch) {
+      var hex = ch.charCodeAt(0).toString(16);
+      return '%' + ('00' + hex).slice(-2);
+    }).join(''));
+  } catch (e3) {
+    return binary;
+  }
+}
+
+function extractProxyUris(value) {
+  return text(value).split(/\r?\n/).map(function (line) {
+    return text(line);
+  }).filter(function (line) {
+    return looksLikeProxyUri(line);
+  });
+}
+
+function parseSubscriptionText(value) {
+  var direct = extractProxyUris(value);
+  var decoded;
+
+  if (direct.length) {
+    return direct;
+  }
+
+  decoded = decodeBase64Text(value);
+  if (decoded) {
+    return extractProxyUris(decoded);
+  }
+
+  return [];
+}
+
+function fetchSubscriptionText(url) {
+  var candidates = [
+    { command: '/bin/busybox', args: ['wget', '-qO-', url] },
+    { command: '/usr/bin/wget', args: ['-qO-', url] },
+    { command: '/usr/bin/curl', args: ['-fsSL', url] }
+  ];
+  var idx = 0;
+
+  function next() {
+    var candidate = candidates[idx++];
+
+    if (!candidate) {
+      return Promise.reject(new Error('subscription fetch failed'));
+    }
+
+    return fs.exec(candidate.command, candidate.args)
+      .then(function (res) {
+        var body = text((res && res.stdout) || '');
+        if (!body) {
+          throw new Error('empty subscription response');
+        }
+        return body;
+      })
+      .catch(function () {
+        return next();
+      });
+  }
+
+  return next();
+}
+
 function getRuntimeNodeName(card) {
   if (!card.sectionId || card.itemIndex == null) {
     return '';
@@ -424,7 +562,7 @@ function collectCards(directPingMaps, proxyLatencyMaps, proxyState) {
       statusColor: status.color,
       latency: status.latency,
       isActive: entry.runtimeNodeName === activeNode
-    });
+    }));
   });
 
   cards.sort(function (a, b) {
@@ -564,11 +702,28 @@ return view.extend({
     var addInput;
     var addButton;
     var pingAllButton;
+    var subscriptionInput;
+    var subscriptionParseButton;
+    var subscriptionClearButton;
+    var subscriptionPingAllButton;
+    var subscriptionAddSelectedButton;
+    var subscriptionContainer;
+    var serversTabButton;
+    var subscriptionTabButton;
+    var serversPanel;
+    var subscriptionPanel;
     var live = liveData || { directPingMaps: {}, proxyLatencyMaps: {}, proxyState: {} };
     var expandedCards = {};
+    var activeTab = 'servers';
+    var importedItems = [];
+    var importedExpanded = {};
 
     function getCardKey(card) {
       return [card.sectionId, card.optionName, String(card.itemIndex), card.rawUri].join('||');
+    }
+
+    function getImportKey(item) {
+      return ['import', item.rawUri].join('||');
     }
 
     function hasPendingRemovals() {
@@ -577,6 +732,29 @@ return view.extend({
 
     function hasPendingAdditions() {
       return Object.keys(pendingAdditions).length > 0;
+    }
+
+    function hasImportedSelection() {
+      return importedItems.some(function (item) {
+        return !!item.checked;
+      });
+    }
+
+    function isUriInPending(rawUri, sectionId, optionName) {
+      return Object.keys(pendingAdditions).some(function (pendingKey) {
+        var item = pendingAdditions[pendingKey];
+        return item.sectionId === sectionId &&
+          item.optionName === optionName &&
+          item.rawUri === rawUri;
+      });
+    }
+
+    function isUriInCards(rawUri, sectionId, optionName) {
+      return cards.some(function (card) {
+        return card.sectionId === sectionId &&
+          card.optionName === optionName &&
+          card.rawUri === rawUri;
+      });
     }
 
     function updateActionButtons() {
@@ -588,6 +766,10 @@ return view.extend({
       if (resetButton) {
         resetButton.disabled = !hasPending;
         resetButton.style.opacity = hasPending ? '1' : '.55';
+      }
+      if (subscriptionAddSelectedButton) {
+        subscriptionAddSelectedButton.disabled = !hasImportedSelection();
+        subscriptionAddSelectedButton.style.opacity = hasImportedSelection() ? '1' : '.55';
       }
     }
 
@@ -635,6 +817,50 @@ return view.extend({
       });
 
       return list;
+    }
+
+    function getImportedStatusLabel(item) {
+      if (isUriInPending(item.rawUri, 'main', 'selector_proxy_links')) {
+        return t('subscription_pending');
+      }
+      if (isUriInCards(item.rawUri, 'main', 'selector_proxy_links')) {
+        return t('subscription_duplicate');
+      }
+      return t('subscription_ready');
+    }
+
+    function setActiveTab(tabName) {
+      activeTab = tabName === 'subscription' ? 'subscription' : 'servers';
+      serversPanel.style.display = activeTab === 'servers' ? 'block' : 'none';
+      subscriptionPanel.style.display = activeTab === 'subscription' ? 'block' : 'none';
+
+      [serversTabButton, subscriptionTabButton].forEach(function (button) {
+        button.style.background = '#202838';
+        button.style.borderColor = '#31425d';
+        button.style.color = '#cbd8ea';
+      });
+
+      (activeTab === 'servers' ? serversTabButton : subscriptionTabButton).style.background = '#2a354a';
+      (activeTab === 'servers' ? serversTabButton : subscriptionTabButton).style.borderColor = '#5272a3';
+      (activeTab === 'servers' ? serversTabButton : subscriptionTabButton).style.color = '#f4f7ff';
+    }
+
+    function stageUri(rawUri, sectionId, optionName) {
+      var key;
+
+      if (!looksLikeProxyUri(rawUri)) {
+        setInfo(t('add_invalid'), true);
+        return false;
+      }
+
+      if (isUriInCards(rawUri, sectionId, optionName) || isUriInPending(rawUri, sectionId, optionName)) {
+        setInfo(t('add_duplicate'), true);
+        return false;
+      }
+
+      key = [sectionId, optionName, 'new', rawUri].join('||');
+      pendingAdditions[key] = buildStagedCard(rawUri, sectionId, optionName);
+      return true;
     }
 
     function setInfo(message, isError) {
@@ -875,6 +1101,139 @@ return view.extend({
       updateActionButtons();
     }
 
+    function rebuildImportedList() {
+      subscriptionContainer.innerHTML = '';
+
+      if (!importedItems.length) {
+        subscriptionContainer.appendChild(el('div', {
+          style: 'padding:14px;border-radius:14px;background:#171d28;border:1px solid #2d3749;color:#aab8cf;'
+        }, [t('subscription_none')]));
+        updateActionButtons();
+        return;
+      }
+
+      importedItems.forEach(function (item) {
+        var key = getImportKey(item);
+        var statusText = getImportedStatusLabel(item);
+        var statusColor = item.latency != null ? '#7effc2' : (item.statusLabel === t('status_dead') ? '#ff8f8f' : '#90a2bf');
+        var detailsButton = el('button', {
+          type: 'button',
+          title: t('details'),
+          class: 'podkop-delete-btn'
+        }, ['👁']);
+        var pingButton = el('button', {
+          type: 'button',
+          title: t('ping'),
+          class: 'podkop-delete-btn'
+        }, ['↻']);
+        var addImportButton = el('button', {
+          type: 'button',
+          title: t('add'),
+          class: 'podkop-delete-btn'
+        }, ['＋']);
+
+        detailsButton.addEventListener('click', function (ev) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          importedExpanded[key] = !importedExpanded[key];
+          rebuildImportedList();
+        });
+
+        pingButton.addEventListener('click', function (ev) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          pingButton.disabled = true;
+          setInfo(t('pinging'), false);
+          pingTargetHost(item.pingTarget)
+            .then(function (delay) {
+              if (delay != null) {
+                item.latency = delay;
+                item.statusLabel = t('status_ok');
+                item.statusColor = '#7effc2';
+              } else {
+                item.latency = null;
+                item.statusLabel = t('status_dead');
+                item.statusColor = '#ff8f8f';
+              }
+              setInfo('', false);
+              rebuildImportedList();
+            })
+            .catch(function (err) {
+              console.error('Podkop Dashboard import ping failed', err, item);
+              setInfo(t('delete_error'), true);
+            })
+            .finally(function () {
+              pingButton.disabled = false;
+            });
+        });
+
+        addImportButton.addEventListener('click', function (ev) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          if (stageUri(item.rawUri, 'main', 'selector_proxy_links')) {
+            setInfo(t('subscription_added'), false);
+            rebuildCards();
+            rebuildImportedList();
+          }
+        });
+
+        subscriptionContainer.appendChild(el('div', {
+          class: 'podkop-lite-card'
+        }, [
+          el('div', {
+            style: 'display:flex;align-items:flex-start;gap:10px;'
+          }, [
+            el('input', {
+              type: 'checkbox',
+              style: 'margin-top:3px;accent-color:#5b92ff;'
+            }, []),
+            el('div', { style: 'min-width:0;flex:1 1 auto;' }, [
+              el('div', {
+                style: 'display:flex;align-items:flex-start;gap:8px;justify-content:space-between;'
+              }, [
+                el('div', {
+                  style: 'font-size:15px;font-weight:700;line-height:1.25;color:#f4f7ff;word-break:break-word;'
+                }, [item.displayName]),
+                el('div', {
+                  style: 'display:flex;align-items:center;gap:4px;flex:none;'
+                }, [detailsButton, pingButton, addImportButton])
+              ]),
+              el('div', {
+                style: 'margin-top:6px;display:flex;align-items:center;gap:8px;flex-wrap:wrap;'
+              }, [
+                el('span', {
+                  style: 'display:inline-flex;align-items:center;justify-content:center;height:22px;padding:0 8px;border-radius:999px;border:1px solid #31425d;background:#202838;color:#9fc0ff;font-size:11px;font-weight:700;white-space:nowrap;'
+                }, [item.protocol]),
+                el('span', {
+                  style: 'display:inline-flex;align-items:center;justify-content:center;height:22px;padding:0 8px;border-radius:999px;border:1px solid rgba(143,162,192,.22);background:rgba(143,162,192,.08);color:' + statusColor + ';font-size:11px;font-weight:700;white-space:nowrap;'
+                }, [item.latency != null ? ((item.statusLabel || t('status_ok')) + ' • ' + item.latency + ' ms') : (item.statusLabel || t('status_unknown'))]),
+                el('span', {
+                  style: 'display:inline-flex;align-items:center;justify-content:center;height:22px;padding:0 8px;border-radius:999px;border:1px solid rgba(143,162,192,.22);background:rgba(143,162,192,.08);color:#cbd8ea;font-size:11px;font-weight:700;white-space:nowrap;'
+                }, [statusText])
+              ]),
+              el('div', {
+                style: importedExpanded[key] ? 'display:block;margin-top:8px;' : 'display:none;margin-top:8px;'
+              }, [
+                metaLine(t('status'), item.latency != null ? ((item.statusLabel || t('status_ok')) + ' • ' + item.latency + ' ms') : (item.statusLabel || t('status_unknown'))),
+                el('div', { class: 'podkop-lite-uri' }, [
+                  el('div', { style: 'color:#7f93b2;margin-bottom:3px;' }, [t('raw_uri') + ':']),
+                  el('div', {}, [item.rawUri])
+                ])
+              ])
+            ])
+          ])
+        ]));
+
+        (subscriptionContainer.lastChild.querySelector('input[type="checkbox"]')).checked = !!item.checked;
+        subscriptionContainer.lastChild.querySelector('input[type="checkbox"]').addEventListener('change', function (ev) {
+          item.checked = !!ev.target.checked;
+          updateActionButtons();
+        });
+      });
+
+      updateActionButtons();
+    }
+
     function applyPendingRemovals() {
       var grouped = {};
       var keys = Object.keys(pendingRemovals);
@@ -971,35 +1330,148 @@ return view.extend({
       var rawUri = text(addInput && addInput.value);
       var sectionId = 'main';
       var optionName = 'selector_proxy_links';
-      var key;
-      var exists;
-
-      if (!looksLikeProxyUri(rawUri)) {
-        setInfo(t('add_invalid'), true);
+      if (!stageUri(rawUri, sectionId, optionName)) {
         return;
       }
-
-      exists = cards.some(function (card) {
-        return card.sectionId === sectionId &&
-          card.optionName === optionName &&
-          card.rawUri === rawUri;
-      }) || Object.keys(pendingAdditions).some(function (pendingKey) {
-        var item = pendingAdditions[pendingKey];
-        return item.sectionId === sectionId &&
-          item.optionName === optionName &&
-          item.rawUri === rawUri;
-      });
-
-      if (exists) {
-        setInfo(t('add_duplicate'), true);
-        return;
-      }
-
-      key = [sectionId, optionName, 'new', rawUri].join('||');
-      pendingAdditions[key] = buildStagedCard(rawUri, sectionId, optionName);
       addInput.value = '';
       setInfo(t('add_staged'), false);
       rebuildCards();
+      rebuildImportedList();
+    }
+
+    function normalizeImportedItems(uris) {
+      var seen = {};
+
+      return uris.filter(function (uri) {
+        var key = text(uri);
+        if (!key || seen[key]) {
+          return false;
+        }
+        seen[key] = true;
+        return true;
+      }).map(function (uri) {
+        return {
+          displayName: getDisplayName(uri),
+          protocol: getProtocolLabel(uri),
+          rawUri: uri,
+          pingTarget: getPingTarget(uri),
+          latency: null,
+          statusLabel: t('status_unknown'),
+          statusColor: '#90a2bf',
+          checked: !isUriInCards(uri, 'main', 'selector_proxy_links') && !isUriInPending(uri, 'main', 'selector_proxy_links')
+        };
+      });
+    }
+
+    function handleParseSubscription() {
+      var source = text(subscriptionInput && subscriptionInput.value);
+
+      if (!source) {
+        setInfo(t('subscription_empty'), true);
+        return;
+      }
+
+      subscriptionParseButton.disabled = true;
+      if (subscriptionClearButton) {
+        subscriptionClearButton.disabled = true;
+      }
+      setInfo(t('subscription_loading'), false);
+
+      (isLikelyUrl(source) ? fetchSubscriptionText(source) : Promise.resolve(source))
+        .then(function (content) {
+          var parsed = parseSubscriptionText(content);
+          if (!parsed.length) {
+            throw new Error('subscription parse failed');
+          }
+          importedItems = normalizeImportedItems(parsed);
+          setInfo(t('subscription_loaded'), false);
+          rebuildImportedList();
+        })
+        .catch(function (err) {
+          console.error('Podkop Dashboard parse subscription failed', err);
+          importedItems = [];
+          rebuildImportedList();
+          setInfo(isLikelyUrl(source) ? t('subscription_fetch_error') : t('subscription_invalid'), true);
+        })
+        .finally(function () {
+          subscriptionParseButton.disabled = false;
+          if (subscriptionClearButton) {
+            subscriptionClearButton.disabled = false;
+          }
+        });
+    }
+
+    function handleClearSubscription() {
+      importedItems = [];
+      importedExpanded = {};
+      if (subscriptionInput) {
+        subscriptionInput.value = '';
+      }
+      setInfo('', false);
+      rebuildImportedList();
+    }
+
+    function handleAddSelectedImports() {
+      var added = 0;
+
+      if (!hasImportedSelection()) {
+        setInfo(t('subscription_checked_only'), true);
+        return;
+      }
+
+      importedItems.forEach(function (item) {
+        if (item.checked && stageUri(item.rawUri, 'main', 'selector_proxy_links')) {
+          added++;
+        }
+      });
+
+      if (!added) {
+        setInfo(t('add_duplicate'), true);
+        rebuildImportedList();
+        return;
+      }
+
+      setInfo(t('subscription_added_count', { count: added }), false);
+      rebuildCards();
+      rebuildImportedList();
+    }
+
+    function handlePingAllImported() {
+      var chain = Promise.resolve();
+
+      if (!importedItems.length) {
+        setInfo(t('subscription_none'), true);
+        return;
+      }
+
+      subscriptionPingAllButton.disabled = true;
+      setInfo(t('pinging'), false);
+
+      importedItems.forEach(function (item) {
+        chain = chain.then(function () {
+          return pingTargetHost(item.pingTarget).then(function (delay) {
+            if (delay != null) {
+              item.latency = delay;
+              item.statusLabel = t('status_ok');
+              item.statusColor = '#7effc2';
+            } else {
+              item.latency = null;
+              item.statusLabel = t('status_dead');
+              item.statusColor = '#ff8f8f';
+            }
+          });
+        });
+      });
+
+      chain.then(function () {
+        setInfo('', false);
+        rebuildImportedList();
+      }).catch(function (err) {
+        console.error('Podkop Dashboard ping imported failed', err);
+        setInfo(t('delete_error'), true);
+      }).finally(function () {
+        subscriptionPingAllButton.disabled = false;
+      });
     }
 
     root.appendChild(el('style', {}, [
@@ -1009,6 +1481,7 @@ return view.extend({
       '.podkop-delete-btn{width:24px;min-width:24px;height:24px;padding:0;border:0;border-radius:8px;background:transparent;color:#91a2bf;cursor:pointer;font-size:14px;line-height:1;transition:color .12s ease,background .12s ease;}',
       '.podkop-delete-btn:hover{color:#ff6b6b;background:rgba(170,55,55,.12);}',
       '.podkop-delete-btn:disabled{opacity:.5;cursor:default;}',
+      '.podkop-tab-btn{height:34px;padding:0 14px;border:1px solid #31425d;border-radius:10px;background:#202838;color:#cbd8ea;font-size:13px;font-weight:700;cursor:pointer;}',
       '@media (max-width: 640px){.podkop-lite-grid{grid-template-columns:1fr;}}'
     ]));
 
@@ -1032,36 +1505,92 @@ return view.extend({
       el('div', {
         style: 'display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:14px;'
       }, [
-        (addInput = el('input', {
-          type: 'text',
-          placeholder: t('new_uri_placeholder'),
-          style: 'flex:1 1 520px;min-width:240px;height:36px;padding:0 12px;border:1px solid #31425d;border-radius:10px;background:#121823;color:#e8eefc;font-size:13px;'
-        })),
-        (addButton = el('button', {
+        (serversTabButton = el('button', {
           type: 'button',
-          style: 'height:36px;padding:0 14px;border:1px solid #2f6d4a;border-radius:10px;background:#1f3b2c;color:#d8ffe3;font-size:13px;font-weight:700;cursor:pointer;'
-        }, [t('add')]))
+          class: 'podkop-tab-btn'
+        }, [t('tab_servers')])),
+        (subscriptionTabButton = el('button', {
+          type: 'button',
+          class: 'podkop-tab-btn'
+        }, [t('tab_subscription')]))
       ]),
-      el('div', { style: 'display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:14px;' }, [
-        (pingAllButton = el('button', {
-          type: 'button',
-          style: 'height:34px;padding:0 14px;border:1px solid #42526a;border-radius:10px;background:#202838;color:#cbd8ea;font-size:13px;font-weight:700;cursor:pointer;'
-        }, [t('ping_all')])),
-        (saveApplyButton = el('button', {
-          type: 'button',
-          style: 'height:34px;padding:0 14px;border:1px solid #2f6d4a;border-radius:10px;background:#1f3b2c;color:#d8ffe3;font-size:13px;font-weight:700;cursor:pointer;'
-        }, [t('save_apply')])),
-        (resetButton = el('button', {
-          type: 'button',
-          style: 'height:34px;padding:0 14px;border:1px solid #42526a;border-radius:10px;background:#202838;color:#cbd8ea;font-size:13px;font-weight:700;cursor:pointer;'
-        }, [t('reset')]))
-      ]),
-      (cardsContainer = el('div', { class: 'podkop-lite-grid' }, cards.length ? [] : [
+      (serversPanel = el('div', {}, [
         el('div', {
-          style: 'padding:14px;border-radius:14px;background:#171d28;border:1px solid #2d3749;color:#aab8cf;'
-        }, [t('empty')])
+          style: 'display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:14px;'
+        }, [
+          (addInput = el('input', {
+            type: 'text',
+            placeholder: t('new_uri_placeholder'),
+            style: 'flex:1 1 520px;min-width:240px;height:36px;padding:0 12px;border:1px solid #31425d;border-radius:10px;background:#121823;color:#e8eefc;font-size:13px;'
+          })),
+          (addButton = el('button', {
+            type: 'button',
+            style: 'height:36px;padding:0 14px;border:1px solid #2f6d4a;border-radius:10px;background:#1f3b2c;color:#d8ffe3;font-size:13px;font-weight:700;cursor:pointer;'
+          }, [t('add')]))
+        ]),
+        el('div', { style: 'display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:14px;' }, [
+          (pingAllButton = el('button', {
+            type: 'button',
+            style: 'height:34px;padding:0 14px;border:1px solid #42526a;border-radius:10px;background:#202838;color:#cbd8ea;font-size:13px;font-weight:700;cursor:pointer;'
+          }, [t('ping_all')])),
+          (saveApplyButton = el('button', {
+            type: 'button',
+            style: 'height:34px;padding:0 14px;border:1px solid #2f6d4a;border-radius:10px;background:#1f3b2c;color:#d8ffe3;font-size:13px;font-weight:700;cursor:pointer;'
+          }, [t('save_apply')])),
+          (resetButton = el('button', {
+            type: 'button',
+            style: 'height:34px;padding:0 14px;border:1px solid #42526a;border-radius:10px;background:#202838;color:#cbd8ea;font-size:13px;font-weight:700;cursor:pointer;'
+          }, [t('reset')]))
+        ]),
+        (cardsContainer = el('div', { class: 'podkop-lite-grid' }, cards.length ? [] : [
+          el('div', {
+            style: 'padding:14px;border-radius:14px;background:#171d28;border:1px solid #2d3749;color:#aab8cf;'
+          }, [t('empty')])
+        ]))
+      ])),
+      (subscriptionPanel = el('div', { style: 'display:none;' }, [
+        el('div', { style: 'font-size:16px;font-weight:700;color:#f4f7ff;margin-bottom:10px;' }, [t('subscription_title')]),
+        (subscriptionInput = el('textarea', {
+          placeholder: t('subscription_placeholder'),
+          style: 'display:block;width:100%;min-height:120px;resize:vertical;padding:10px 12px;border:1px solid #31425d;border-radius:10px;background:#121823;color:#e8eefc;font-size:13px;line-height:1.45;margin-bottom:14px;'
+        })),
+        el('div', { style: 'display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:14px;' }, [
+          (subscriptionParseButton = el('button', {
+            type: 'button',
+            style: 'height:34px;padding:0 14px;border:1px solid #2f6d4a;border-radius:10px;background:#1f3b2c;color:#d8ffe3;font-size:13px;font-weight:700;cursor:pointer;'
+          }, [t('parse_subscription')])),
+          (subscriptionPingAllButton = el('button', {
+            type: 'button',
+            style: 'height:34px;padding:0 14px;border:1px solid #42526a;border-radius:10px;background:#202838;color:#cbd8ea;font-size:13px;font-weight:700;cursor:pointer;'
+          }, [t('subscription_ping_all')])),
+          (subscriptionAddSelectedButton = el('button', {
+            type: 'button',
+            style: 'height:34px;padding:0 14px;border:1px solid #2f6d4a;border-radius:10px;background:#1f3b2c;color:#d8ffe3;font-size:13px;font-weight:700;cursor:pointer;'
+          }, [t('subscription_add_selected')])),
+          (subscriptionClearButton = el('button', {
+            type: 'button',
+            style: 'height:34px;padding:0 14px;border:1px solid #42526a;border-radius:10px;background:#202838;color:#cbd8ea;font-size:13px;font-weight:700;cursor:pointer;'
+          }, [t('clear_subscription')]))
+        ]),
+        (subscriptionContainer = el('div', { class: 'podkop-lite-grid' }, [
+          el('div', {
+            style: 'padding:14px;border-radius:14px;background:#171d28;border:1px solid #2d3749;color:#aab8cf;'
+          }, [t('subscription_none')])
+        ]))
       ]))
     ]));
+
+    serversTabButton.addEventListener('click', function (ev) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      setActiveTab('servers');
+    });
+
+    subscriptionTabButton.addEventListener('click', function (ev) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      setActiveTab('subscription');
+    });
 
     saveApplyButton.addEventListener('click', function (ev) {
       ev.preventDefault();
@@ -1073,6 +1602,30 @@ return view.extend({
       ev.preventDefault();
       ev.stopPropagation();
       handleAddServer();
+    });
+
+    subscriptionParseButton.addEventListener('click', function (ev) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      handleParseSubscription();
+    });
+
+    subscriptionClearButton.addEventListener('click', function (ev) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      handleClearSubscription();
+    });
+
+    subscriptionPingAllButton.addEventListener('click', function (ev) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      handlePingAllImported();
+    });
+
+    subscriptionAddSelectedButton.addEventListener('click', function (ev) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      handleAddSelectedImports();
     });
 
     pingAllButton.addEventListener('click', function (ev) {
@@ -1103,6 +1656,13 @@ return view.extend({
       }
     });
 
+    subscriptionInput.addEventListener('keydown', function (ev) {
+      if ((ev.ctrlKey || ev.metaKey) && ev.key === 'Enter') {
+        ev.preventDefault();
+        handleParseSubscription();
+      }
+    });
+
     resetButton.addEventListener('click', function (ev) {
       ev.preventDefault();
       ev.stopPropagation();
@@ -1113,10 +1673,13 @@ return view.extend({
         addInput.value = '';
       }
       rebuildCards();
+      rebuildImportedList();
     });
 
     rebuildCards();
+    rebuildImportedList();
     updateActionButtons();
+    setActiveTab('servers');
 
     if (!cards.length) {
       cardsContainer.innerHTML = '';
